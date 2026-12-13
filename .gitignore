@@ -1,0 +1,22 @@
+# Python / ETL
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+etl/raw/
+etl/.cache/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Generated data artifacts (built locally or by GitHub Actions; too large for git)
+public/data/towers.pmtiles
+public/data/shards/
+public/data/meta.json
+public/data/changelog.json
+
+# Keep snapshot manifests compact in data-snapshots/ or external storage
+*.log
+.DS_Store

@@ -1,0 +1,17 @@
+[project]
+name = "canadian-cell-map-etl"
+version = "1.0.0"
+description = "Automated ISED Spectrum Management System ETL and PMTiles generator for Canadian Cellular Towers"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.2.0",
+    "mapbox-vector-tile>=2.1.0",
+    "numpy>=2.0.0",
+    "pmtiles>=3.5.0",
+    "shapely>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
