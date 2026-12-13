@@ -15,3 +15,11 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+
+# Dependency-only project: the ETL runs from the source tree (python etl/build_data.py).
+[tool.setuptools]
+py-modules = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

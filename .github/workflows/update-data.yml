@@ -1,0 +1,178 @@
+name: Update data
+
+# Rebuilds the dataset when ISED publishes a new Site Data Extract and deploys
+# the site to GitHub Pages.
+#
+# One-time setup:
+#   * Settings -> Pages -> Source: "GitHub Actions".
+#
+# Optional repository variables:
+#   * PUBLISHED_DATA_URL  Base URL of the published data directory (no trailing
+#                         slash), e.g. https://data.example.org/data. Defaults to
+#                         <GitHub Pages URL>/data. Set it when the app reads its
+#                         data from R2 or a custom domain.
+#
+# Optional Cloudflare R2 mirror (all four secrets must be set to enable it):
+#   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
+
+on:
+  schedule:
+    - cron: '15 8 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and redeploy even if ISED's file is unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check ISED for a new extract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      data_url: ${{ steps.urls.outputs.data_url }}
+      base_path: ${{ steps.urls.outputs.base_path }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - id: pages
+        uses: actions/configure-pages@v5
+
+      - id: urls
+        name: Resolve published URLs
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          PUBLISHED_DATA_URL: ${{ vars.PUBLISHED_DATA_URL }}
+        run: |
+          data_url="${PUBLISHED_DATA_URL:-${PAGES_BASE_URL%/}/data}"
+          echo "data_url=${data_url%/}" >> "$GITHUB_OUTPUT"
+          echo "base_path=${PAGES_BASE_PATH%/}/" >> "$GITHUB_OUTPUT"
+
+      # HEAD request against ISED compared with the published meta.json.
+      # Uses only the Python standard library, so nothing is installed here.
+      - id: check
+        name: Compare ETag / Last-Modified
+        env:
+          DATA_URL: ${{ steps.urls.outputs.data_url }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=(--check-only --published-meta "${DATA_URL}/meta.json")
+          if [ "${FORCE}" = "true" ]; then args+=(--force); fi
+          python etl/build_data.py "${args[@]}"
+
+  build:
+    name: Run ETL and build the site
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      DATA_URL: ${{ needs.check.outputs.data_url }}
+      R2_ENABLED: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_BUCKET != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: etl/pyproject.toml
+
+      - name: Install ETL dependencies
+        run: python -m pip install -e etl
+
+      # The published snapshot index is what this month is diffed against. On the
+      # very first run neither file exists and the ETL uses its bootstrap changelog.
+      - name: Fetch previous snapshot
+        run: |
+          mkdir -p "${RUNNER_TEMP}/previous"
+          for name in snapshot_index.json.gz snapshot_baseline.json.gz; do
+            target="${RUNNER_TEMP}/previous/${name}"
+            if curl --fail --silent --show-error --location --retry 3 \
+                 --output "${target}" "${DATA_URL}/${name}" && gzip --test "${target}"; then
+              echo "fetched ${name}"
+            else
+              rm -f "${target}"
+              echo "no published ${name}"
+            fi
+          done
+
+      - name: Run ETL
+        run: |
+          python etl/build_data.py \
+            --previous-snapshot "${RUNNER_TEMP}/previous/snapshot_index.json.gz" \
+            --baseline-snapshot "${RUNNER_TEMP}/previous/snapshot_baseline.json.gz" \
+            --out-dir public/data
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build site
+        env:
+          VITE_BASE_PATH: ${{ needs.check.outputs.base_path }}
+        run: pnpm run build
+
+      # meta.json is uploaded last so readers never see it describe files that
+      # are still in flight. Checksum settings keep AWS CLI v2 compatible with R2.
+      - name: Mirror data to Cloudflare R2
+        if: env.R2_ENABLED == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          aws s3 sync public/data "s3://${R2_BUCKET}/data" \
+            --endpoint-url "${R2_ENDPOINT}" --exclude meta.json --delete --no-progress
+          aws s3 cp public/data/meta.json "s3://${R2_BUCKET}/data/meta.json" \
+            --endpoint-url "${R2_ENDPOINT}" --cache-control "no-cache" --no-progress
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

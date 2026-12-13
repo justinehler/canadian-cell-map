@@ -10,12 +10,15 @@ etl/.cache/
 node_modules/
 dist/
 .vite/
+tsconfig.tsbuildinfo
 
 # Generated data artifacts (built locally or by GitHub Actions; too large for git)
 public/data/towers.pmtiles
 public/data/shards/
 public/data/meta.json
 public/data/changelog.json
+public/data/snapshot_index.json.gz
+public/data/snapshot_baseline.json.gz
 
 # Keep snapshot manifests compact in data-snapshots/ or external storage
 *.log

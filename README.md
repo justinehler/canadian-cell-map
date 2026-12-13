@@ -1,15 +1,15 @@
 # Canadian Cell Map
 
-Interactive map of Canadian cellular towers built directly from ISED's monthly [Terrestrial Spectrum Licence Site Data Extract](https://ised-isde.canada.ca/site/spectrum-management-system/en/download-sms-data), with automated updates, directional sector visualization, terrain-aware signal estimation, and monthly deployment tracking.
+Interactive map of Canadian cellular towers built from ISED's monthly [Terrestrial Spectrum Licence Site Data Extract](https://ised-isde.canada.ca/site/spectrum-management-system/en/download-sms-data), with directional sector lobes, terrain-aware signal modeling, and automated monthly deployment tracking.
 
-## Features
+## What's included
 
-- **Automated Monthly ISED ETL** (`etl/`): Checks ISED's `Site_Data_Extract_FX.zip` via HTTP `ETag`/`Last-Modified`, normalizes mixed power units (W vs. dBm), clusters colocated carriers within ~25 m, builds PMTiles vector tiles + 0.25° spatial detail shards, and generates a monthly deployment changelog.
-- **Directionality & Downtilt Visualization**: Renders 3GPP-shaped radiation lobes from ISED's horizontal beamwidth, azimuth, frequency band, and EIRP, plus geometric vertical downtilt ground-strike bounds and a 360° sector compass rose.
-- **Terrain-Aware Signal & Pin Testing**: Fetches public 30 m AWS Terrarium elevation tiles in a Web Worker to compute multi-knife-edge terrain diffraction, Fresnel zone clearance, estimated RSRP, and bandwidth/MIMO capacity scores for any tower or dropped pin in Canada.
-- **Monthly Deployment Changelog**: Tracks newly added, 5G-upgraded, and removed sites across updates (and falls back to recent `date_last_changed` filings on initial bootstrap).
+- **Automated monthly ISED ETL (`etl/`)**: Checks `Site_Data_Extract_FX.zip` via HTTP `ETag`/`Last-Modified`, normalizes mixed power units (W vs. dBm) and downtilt signs, clusters colocated carriers within 25 m, builds PMTiles vector tiles + 0.25° spatial detail shards, and generates a monthly deployment changelog.
+- **Directionality & downtilt visualization**: Draws 3GPP-shaped radiation lobes from filed azimuth, horizontal beamwidth, frequency band, and EIRP, along with vertical downtilt ground-strike arcs and an interactive 360° sector rose.
+- **Terrain-aware signal & pin testing**: Fetches public 30 m AWS Terrarium elevation tiles in a Web Worker to compute knife-edge terrain diffraction, first Fresnel zone clearance, estimated RSRP, and bandwidth/MIMO capacity scores for any selected tower or dropped pin in Canada.
+- **Monthly deployment updates**: Compares consecutive monthly snapshots to highlight new, 5G-upgraded, and removed sites (and uses recent 30-day `date_last_changed` filings on initial bootstrap).
 
-## Local Setup
+## Local setup
 
 ```bash
 # 1. Install frontend dependencies
@@ -19,12 +19,27 @@ pnpm install
 uv venv .venv
 uv pip install --python .venv/bin/python -e "etl[dev]"
 
-# 3. Download ISED data and build tiles + shards
+# 3. Download ISED data and build tiles + shards (~1 min)
 .venv/bin/python etl/build_data.py
 
-# 4. Run dev server
+# 4. Start local preview
 pnpm dev
 ```
+
+## Tests
+
+```bash
+pnpm typecheck
+pnpm test
+.venv/bin/pytest
+```
+
+## Automated deployment
+
+`.github/workflows/update-data.yml` checks ISED daily via HTTP `HEAD` and rebuilds + deploys automatically whenever a new monthly extract is published:
+
+1. Enable **Settings → Pages → Source: GitHub Actions** once on the repository.
+2. *(Optional)* To mirror `public/data/` to Cloudflare R2, set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET` repository secrets and `PUBLISHED_DATA_URL` as a repository variable.
 
 ## License
 
