@@ -19,6 +19,13 @@ Licensee names present in the December 2026 extract (cellular technologies only)
     cogeco     Cogeco Connexion Inc.
     sogetel    Sogetel Mobilité inc.
     other      Xplore Inc., Xplore Spectrum 1 Network LP, SSI Micro, Ice Wireless, Ecotel, ...
+
+One licensee is shared: "Orion Wireless Partnership (WCS)" holds the 2300 MHz WCS
+licences Bell and Rogers use for LTE band 30. Its cells are attributed by the
+PLMN in their cell id (``302610`` Bell, ``302720`` Rogers); see ``resolve_carrier``.
+
+The carrier is who owns the station, not what it is used for. Fixed wireless and
+private networks keep their owner here and are told apart in ``etl/service.py``.
 """
 
 from __future__ import annotations
@@ -108,3 +115,22 @@ def normalize_carrier(name: str | None) -> str:
         if pattern.search(folded):
             return carrier
     return "other"
+
+
+#: Licensees shared by several networks: licensee key prefix -> {PLMN prefix: carrier}.
+_SHARED_LICENSEES: dict[str, dict[str, str]] = {
+    "orionwirelesspartnership": {"302610": "bell", "302720": "rogers"},
+}
+
+
+def resolve_carrier(name: str | None, plmn: str | None = "") -> str:
+    """``CarrierId`` for a licensee and the PLMN prefix of one of its cell ids.
+
+    Identical to :func:`normalize_carrier` except for joint licensees, whose
+    cells belong to whichever partner's PLMN they broadcast.
+    """
+    key = licensee_key(name)
+    for prefix, by_plmn in _SHARED_LICENSEES.items():
+        if key.startswith(prefix):
+            return by_plmn.get((plmn or "").strip(), "other")
+    return normalize_carrier(name)

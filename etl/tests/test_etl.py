@@ -22,11 +22,12 @@ import pytest
 from pmtiles.reader import MmapSource, Reader, all_tiles
 from pmtiles.tile import Compression, TileType, zxy_to_tileid
 
-from etl import build_data, build_tiles, changelog, normalize, pipeline, source
-from etl.carriers import CARRIER_IDS, licensee_key, normalize_carrier
+from etl import build_data, build_tiles, changelog, normalize, pipeline, service, source
+from etl.carriers import CARRIER_IDS, licensee_key, normalize_carrier, resolve_carrier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOWER_TS = REPO_ROOT / "src" / "types" / "tower.ts"
+CARRIERS_TS = REPO_ROOT / "src" / "data" / "carriers.ts"
 
 # --------------------------------------------------------------------------- #
 # TypeScript contract helpers
@@ -47,6 +48,35 @@ def ts_interface_fields(name: str) -> list[str]:
                 fields.append(field.group(1))
         depth += stripped.count("{") - stripped.count("}")
     return fields
+
+
+def ts_optional_fields(name: str) -> set[str]:
+    """Fields of ``export interface <name>`` declared with ``?:``."""
+    text = TOWER_TS.read_text(encoding="utf-8")
+    body = re.search(rf"export interface {name} \{{(.*?)\n\}}", text, re.DOTALL).group(1)
+    return set(re.findall(r"^  (\w+)\?:", body, re.MULTILINE))
+
+
+def matches_interface(record: dict, name: str) -> bool:
+    """Keys are the interface's fields in order; optional ones may be absent."""
+    optional = ts_optional_fields(name)
+    expected = [f for f in ts_interface_fields(name) if f not in optional or f in record]
+    return list(record) == expected
+
+
+def ts_nested_fields(interface: str, field: str) -> list[str]:
+    """Field names of the inline object type ``<field>: { ... }`` inside an interface."""
+    text = TOWER_TS.read_text(encoding="utf-8")
+    body = re.search(rf"export interface {interface} \{{(.*?)\n\}}", text, re.DOTALL).group(1)
+    nested = re.search(rf"\n  {field}: \{{\n(.*?)\n  \}};", body, re.DOTALL)
+    assert nested, f"{interface}.{field} not found in tower.ts"
+    return re.findall(r"^    (\w+)\??:", nested.group(1), re.MULTILINE)
+
+
+def ts_string_const(path: Path, name: str) -> str:
+    match = re.search(rf"export const {name} = '([^']*)';", path.read_text(encoding="utf-8"))
+    assert match, f"{name} not found in {path.name}"
+    return match.group(1)
 
 
 def ts_union(name: str) -> set:
@@ -581,6 +611,7 @@ def test_load_cells_accounting(tmp_path):
     assert stats.tilt_flipped_licensees == ["videotronltee"]
     # 3 Bell + 2 Rogers + 1 Telus at A, 1 at D, 22 at B, 1 at C.
     assert stats.cells == 30
+    assert stats.fwa_cells == 0 and stats.fwa_networks == {}
     assert normalize.assign_sites(con) == 4
     # No personal data ever reaches a table.
     for (table,) in con.execute("SHOW TABLES").fetchall():
@@ -685,14 +716,19 @@ def test_unescaped_quotes_and_commas_are_parsed(first_run):
 
 def test_outputs_match_typescript_interfaces(first_run):
     sites = all_sites(first_run)
-    cell_fields, site_fields = ts_interface_fields("CellRecord"), ts_interface_fields("SiteRecord")
+    assert ts_optional_fields("CellRecord") == {"fwaNetwork"}
+    assert ts_optional_fields("SiteRecord") == {"fwaNetwork"}
     for site in sites.values():
-        assert list(site) == site_fields
+        assert matches_interface(site, "SiteRecord")
+        # No fixed wireless in this extract, so the optional name is never written.
+        assert site["hasMobile"] is True and site["hasFwa"] is False and site["fwaOnly"] is False
+        assert "fwaNetwork" not in site
         assert site["siteType"] in ts_union("SiteTypeCode")
         assert site["structType"] in ts_union("StructureTypeCode")
         assert site["status"] in ts_union("ChangeStatus")
         for cell in site["cells"]:
-            assert list(cell) == cell_fields
+            assert matches_interface(cell, "CellRecord")
+            assert cell["service"] == "mobile" and "fwaNetwork" not in cell
             assert cell["carrier"] in ts_union("CarrierId")
             assert cell["tech"] in ts_union("RadioTech")
             assert cell["bandMhz"] in ts_union("BandMhz")
@@ -710,9 +746,10 @@ def test_outputs_match_typescript_interfaces(first_run):
     meta = json.loads((first_run / "meta.json").read_text(encoding="utf-8"))
     assert list(meta) == ts_interface_fields("DatasetMeta")
     assert list(meta["stats"]) == [
-        "totalSites", "totalCells", "outdoorSites", "sitesWith5G", "sitesWithMidBand5G",
-        "byCarrier", "byProvince", "byBand",
+        "totalSites", "totalCells", "fwaOnlySites", "fwaCells", "outdoorSites", "sitesWith5G",
+        "sitesWithMidBand5G", "byCarrier", "byProvince", "byBand",
     ]
+    assert list(meta["stats"]) == ts_nested_fields("DatasetMeta", "stats")
     log = json.loads((first_run / "changelog.json").read_text(encoding="utf-8"))
     assert list(log) == ts_interface_fields("ChangelogData")
     assert all(list(entry) == ts_interface_fields("ChangelogEntry") for entry in log["entries"])
@@ -729,6 +766,7 @@ def test_meta_json(first_run):
     )
     stats = meta["stats"]
     assert stats["totalSites"] == 4 and stats["totalCells"] == 30
+    assert stats["fwaOnlySites"] == 0 and stats["fwaCells"] == 0
     assert stats["outdoorSites"] == 3
     assert stats["sitesWith5G"] == 1 and stats["sitesWithMidBand5G"] == 1
     assert stats["byCarrier"] == {
@@ -741,7 +779,7 @@ def test_meta_json(first_run):
     assert stats["byBand"] == {
         "700": 3, "850": 1, "1900": 2, "2100": 2, "2600": 21, "3500": 1,
     }
-    assert sum(stats["byBand"].values()) == stats["totalCells"]
+    assert sum(stats["byBand"].values()) == stats["totalCells"] - stats["fwaCells"]
 
 
 # --------------------------------------------------------------------------- #
@@ -932,9 +970,10 @@ def bootstrap_site(cells: list[dict]) -> dict:
             "cells": cells}
 
 
-def cell(carrier="bell", tech="LTE", band=700, changed="2024-01-01", licensee=None) -> dict:
+def cell(carrier="bell", tech="LTE", band=700, changed="2024-01-01", licensee=None,
+         service="mobile") -> dict:
     return {"carrier": carrier, "tech": tech, "bandMhz": band, "lastChanged": changed,
-            "licensee": licensee or carrier}
+            "licensee": licensee or carrier, "service": service}
 
 
 def test_bootstrap_change_modes():
@@ -1141,7 +1180,7 @@ def test_pmtiles_archive_reads_back(first_run):
             "prov": "ON", "primary": "bell", "carriers": ",bell,rogers,telus,",
             "techs": ",5GNR,LTE,HSPA,", "bands": ",700,850,1900,2100,3500,", "has5g": True,
             "hasMid5g": True, "outdoor": True, "struct": "T", "maxHeight": 35, "maxBw": 70,
-            "cells": 6, "sectors": 4, "status": "upgraded",
+            "cells": 6, "sectors": 4, "status": "upgraded", "hasFwa": False, "fwaOnly": False,
         }
         assert isinstance(props["has5g"], bool) and isinstance(props["outdoor"], bool)
 
@@ -1156,7 +1195,8 @@ def test_pmtiles_archive_reads_back(first_run):
         ]
         for feature in sectors:
             assert set(feature["properties"]) == {
-                "siteId", "carrier", "bandGroup", "has5g", "azm", "bwH", "eirpDbm", "omni",
+                "siteId", "carrier", "bandGroup", "fwa", "status", "has5g", "azm", "bwH",
+                "eirpDbm", "omni",
             }
             assert feature["geometry"]["type"] == "Polygon"
             ring = feature["geometry"]["coordinates"][0]
@@ -1164,9 +1204,13 @@ def test_pmtiles_archive_reads_back(first_run):
             assert ring_area(ring) > 0
         rogers_high = next(f["properties"] for f in sectors if f["properties"]["bandGroup"] == "high")
         assert rogers_high == {
-            "siteId": site["id"], "carrier": "rogers", "bandGroup": "high", "has5g": True,
-            "azm": 10, "bwH": 65, "eirpDbm": 76, "omni": False,
+            "siteId": site["id"], "carrier": "rogers", "bandGroup": "high", "fwa": False,
+            "status": "upgraded", "has5g": True, "azm": 10, "bwH": 65, "eirpDbm": 76, "omni": False,
         }
+        # Every layer field the style filters on is declared in the TileJSON metadata.
+        fields = {layer["id"]: set(layer["fields"]) for layer in metadata["vector_layers"]}
+        assert fields["towers"] >= set(props) | {"fwaNetwork"}
+        assert fields["sectors"] == set(rogers_high)
         omni = next(f["properties"] for f in sectors if f["properties"]["carrier"] == "telus")
         assert omni["omni"] is True and omni["bwH"] == 360 and omni["has5g"] is False
     finally:
@@ -1206,7 +1250,8 @@ def synthetic_site(i: int, lat: float, lng: float, outdoor: bool) -> dict:
         "siteType": "O" if outdoor else "I", "structType": "T" if outdoor else "O",
         "structHeightM": 40, "carriers": ["bell"], "primaryCarrier": "bell", "techs": ["LTE"],
         "bands": [700], "maxBwMhz": 10, "maxHeightM": 35 if outdoor else 3, "cellCount": 3,
-        "sectorCount": 3, "status": "", "latestChange": "2024-01-01",
+        "sectorCount": 3, "hasMobile": True, "hasFwa": False, "fwaOnly": False, "status": "",
+        "latestChange": "2024-01-01",
     }
 
 
@@ -1218,8 +1263,9 @@ def test_parallel_build_and_low_zoom_thinning(tmp_path):
     sites = [synthetic_site(i, round(float(lats[i]), 6), round(float(lngs[i]), 6), i % 3 != 0)
              for i in range(count)]
     sectors = [
-        [{"siteId": s["id"], "carrier": "bell", "bandGroup": "low", "has5g": False,
-          "azm": az, "bwH": 65, "eirpDbm": 60.0, "omni": False} for az in (0, 120, 240)]
+        [{"siteId": s["id"], "carrier": "bell", "bandGroup": "low", "fwa": False, "status": "",
+          "has5g": False, "azm": az, "bwH": 65, "eirpDbm": 60.0, "omni": False}
+         for az in (0, 120, 240)]
         for s in sites
     ]
     flags = [(False, False)] * count
@@ -1278,11 +1324,12 @@ def test_parallel_build_and_low_zoom_thinning(tmp_path):
 
 
 def test_sector_aggregation():
-    def sector_cell(carrier, band, azimuth, eirp, tech="LTE", bw=65):
+    def sector_cell(carrier, band, azimuth, eirp, tech="LTE", bw=65, service="mobile"):
         return {"carrier": carrier, "bandMhz": band, "tech": tech, "omni": azimuth is None,
-                "azimuthDeg": azimuth, "horizBwDeg": 360 if azimuth is None else bw, "eirpDbm": eirp}
+                "azimuthDeg": azimuth, "horizBwDeg": 360 if azimuth is None else bw, "eirpDbm": eirp,
+                "service": service}
 
-    site = {"id": "ON-1", "cells": [
+    site = {"id": "ON-1", "status": "upgraded", "cells": [
         sector_cell("bell", 700, 118, 58.0),
         sector_cell("bell", 850, 122, 61.5, tech="5GNR", bw=70),  # same sector, stronger
         sector_cell("bell", 700, 240, 58.0),
@@ -1291,17 +1338,650 @@ def test_sector_aggregation():
         sector_cell("rogers", 700, None, 40.0),
         sector_cell("rogers", 700, 359, 59.0),  # 359 and 2 degrees share the north sector
         sector_cell("rogers", 600, 2, 57.0),
+        # Bell Wireless Home Internet on the same azimuth as Bell's 3500 MHz 5G: its own sector,
+        # even though it is the stronger cell.
+        sector_cell("bell", 3500, 121, 77.0, service="fwa"),
+        sector_cell("other", 3800, 300, 50.0, tech="5GNR", service="fwa"),
     ]}
     features = build_tiles.aggregate_sectors(site)
-    summary = [(f["carrier"], f["bandGroup"], f["azm"], f["omni"]) for f in features]
+    summary = [(f["carrier"], f["bandGroup"], f["azm"], f["omni"], f["fwa"]) for f in features]
     assert summary == [
-        ("bell", "low", 122, False), ("bell", "low", 240, False), ("bell", "mid", 120, False),
-        ("bell", "high", 120, False), ("rogers", "low", 359, False), ("rogers", "low", 0, True),
+        ("bell", "low", 122, False, False), ("bell", "low", 240, False, False),
+        ("bell", "mid", 120, False, False), ("bell", "high", 120, False, False),
+        ("rogers", "low", 359, False, False), ("rogers", "low", 0, True, False),
+        ("bell", "high", 121, False, True), ("other", "high", 300, False, True),
     ]
     merged = features[0]
-    assert merged == {"siteId": "ON-1", "carrier": "bell", "bandGroup": "low", "has5g": True,
-                      "azm": 122, "bwH": 70, "eirpDbm": 61.5, "omni": False}
-    assert features[-1]["bwH"] == 360 and features[1]["has5g"] is False
+    assert merged == {"siteId": "ON-1", "carrier": "bell", "bandGroup": "low", "fwa": False,
+                      "status": "upgraded", "has5g": True, "azm": 122, "bwH": 70, "eirpDbm": 61.5,
+                      "omni": False}
+    assert features[5]["bwH"] == 360 and features[1]["has5g"] is False
+    bell_5g, bell_whi = features[3], features[6]
+    assert bell_5g["eirpDbm"] == 74.0 and bell_5g["has5g"] is True
+    assert bell_whi["eirpDbm"] == 77.0 and bell_whi["has5g"] is False
+    assert {f["status"] for f in features} == {"upgraded"}
+    # A site whose status is not known yet gets an empty one.
+    assert build_tiles.aggregate_sectors({"id": "ON-2", "cells": site["cells"][:1]})[0]["status"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# Fixed wireless and private networks
+# --------------------------------------------------------------------------- #
+
+ROGERS = "Rogers Communications Canada Inc."
+BELL = "Bell Mobility Inc."
+XPLORE = "Xplore Inc."
+ORION = "Orion Wireless Partnership (WCS)"
+
+MOBILE = ("mobile", None)
+SEASIDE = ("fwa", "Seaside Wireless")
+XPLORE_NET = ("fwa", "Xplore")
+BELL_WHI = ("fwa", "Bell Wireless Home Internet")
+COGECO_FWA = ("fwa", "Cogeco Fixed Wireless")
+PRIVATE = ("fwa", "Private network")
+GENERIC_FWA = ("fwa", "Fixed wireless")
+
+
+@pytest.mark.parametrize(
+    ("licensee", "plmn", "category", "tech", "band", "maker", "expected"),
+    [
+        # Seaside Wireless: Rogers-owned, PLMN 302101, TDD-LTE on 3500/3800 MHz.
+        (ROGERS, "302101", "3500B", "LTE", 3500, "899A", SEASIDE),
+        (ROGERS, "302101", "WBS", "LTE", 3800, "899A", SEASIDE),
+        (ROGERS, "302720", "3500B", "LTE", 3500, "661AF", SEASIDE),
+        # Rogers' own network on the same spectrum is 5G NR, and stays mobile.
+        (ROGERS, "302720", "3500B", "5GNR", 3500, "661AF", MOBILE),
+        (ROGERS, "302720", "3800", "5GNR", 3800, "661AF", MOBILE),
+        (ROGERS, "302720", "MBS", "LTE", 700, "661AF", MOBILE),
+        (ROGERS, "720", "AWS", "5GDSS", 2100, "661AF", MOBILE),
+        # Bell Wireless Home Internet: LTE on 3500 MHz.
+        (BELL, "610", "3500B", "LTE", 3500, "661AF", BELL_WHI),
+        (BELL, "302610", "3800", "LTE", 3800, "661AF", BELL_WHI),
+        (BELL, "610", "3500B", "5GNR", 3500, "661AF", MOBILE),
+        (BELL, "610", "PCS", "LTE", 1900, "661AF", MOBILE),
+        (BELL, "610", "BRS", "LTE", 2600, "661AF", MOBILE),
+        (BELL, "", "CELL", "HSPA", 850, "", MOBILE),
+        # Xplore: by licensee or by its PLMN, whatever the band or technology.
+        (XPLORE, "302000", "BRS", "LTE", 2600, "661AF", XPLORE_NET),
+        (XPLORE, "", "3500B", "5GNR", 3500, "661AF", XPLORE_NET),
+        ("Xplore Spectrum 1 Inc.", "302000", "3800", "5GNR", 3800, "", XPLORE_NET),
+        ("Xplornet Communications Inc.", "", "WCS", "LTE", 2300, "", XPLORE_NET),
+        ("Some Rural Licensee Ltd.", "302000", "BRS", "LTE", 2600, "", XPLORE_NET),
+        # WBS licences are fixed wireless by definition.
+        ("Prairie Fixed Wireless Ltd.", "1", "WBS", "LTE", 3800, "", GENERIC_FWA),
+        ("Prairie Fixed Wireless Ltd.", "", "WBS", "5GNR", 3800, "", GENERIC_FWA),
+        # Cogeco's fixed wireless is LTE on 3500 MHz or Telrad/Baicells radios.
+        ("Cogeco Connexion Inc.", "", "3500B", "LTE", 3500, "661AF", COGECO_FWA),
+        ("Cogeco Connexion Inc.", "", "BRS", "LTE", 2600, "899A", COGECO_FWA),
+        ("Cogeco Connexion Inc.", "", "BRS", "LTE", 2600, "20982", COGECO_FWA),
+        ("Cogeco Connexion Inc.", "", "3500B", "5GNR", 3500, "661AF", MOBILE),
+        ("Cogeco Connexion Inc.", "", "BRS", "LTE", 2600, "661AF", MOBILE),
+        # Fixed wireless radio makers on anyone else's licence.
+        ("Hilltop Broadband Inc.", "", "BRS", "LTE", 2600, "899A", GENERIC_FWA),
+        ("Hilltop Broadband Inc.", "", "PCS", "LTE", 1900, "20982", GENERIC_FWA),
+        ("Hilltop Broadband Inc.", "", "3500B", "LTE", 3500, "", GENERIC_FWA),
+        # Private and test networks.
+        ("Dow Chemical Canada ULC", "", "BRS", "LTE", 2600, "", PRIVATE),
+        ("Northern Mine Corp.", "999999", "PCS", "LTE", 1900, "", PRIVATE),
+        ("Northern Mine Corp.", "001001", "PCS", "LTE", 1900, "", PRIVATE),
+        ("Northern Mine Corp.", "00000", "AWS", "5GNR", 2100, "", PRIVATE),
+        ("Northern Mine Corp.", "0000", "AWS", "LTE", 2100, "", PRIVATE),
+        # Public mobile networks on their ordinary bands.
+        ("TELUS Communications Inc.", "220", "3500B", "5GNR", 3500, "661AF", MOBILE),
+        ("TELUS Communications Inc.", "220", "CELL", "HSPA", 850, "", MOBILE),
+        ("Vidéotron ltée", "500", "AWS", "LTE", 2100, "", MOBILE),
+        ("Vidéotron ltée", "302500", "3500B", "5GNR", 3500, "", MOBILE),
+        ("Saskatchewan Telecommunications", "302780", "MBS", "LTE", 700, "", MOBILE),
+        ("Bragg Communications Inc.", "302270", "AWS", "LTE", 2100, "", MOBILE),
+        ("Bragg Communications Inc.", "302270", "600", "5GNR", 600, "", MOBILE),
+        ("TBayTel", "302656", "CELL", "HSPA", 850, "", MOBILE),
+        ("Ice Wireless Inc.", "302620", "AWS", "LTE", 2100, "", MOBILE),
+        ("SSI Micro Ltd.", "302480", "AWS", "LTE", 2100, "", MOBILE),
+        ("Keewaytinook Okimakanak (KNet)", "302530", "CELL", "GSM", 850, "", MOBILE),
+        # Orion is Bell and Rogers' shared WCS licensee: ordinary mobile spectrum.
+        (ORION, "302610", "WCS", "LTE", 2300, "661AF", MOBILE),
+        (ORION, "302720", "WCS", "LTE", 2300, "661AF", MOBILE),
+    ],
+)
+def test_service_classification(licensee, plmn, category, tech, band, maker, expected):
+    assert service.classify_service(
+        licensee=licensee, carrier=resolve_carrier(licensee, plmn), plmn=plmn,
+        licence_category=category, tech=tech, band=band, radio_maker=maker,
+    ) == expected
+
+
+def test_service_classification_tolerates_missing_fields():
+    assert service.classify_service(
+        licensee=None, carrier="other", plmn=None, licence_category=None, tech="LTE", band=700,
+        radio_maker=None,
+    ) == MOBILE
+    assert service.classify_service(
+        licensee=" xplore inc. ", carrier="other", plmn=None, licence_category=None, tech="LTE",
+        band=700, radio_maker=None,
+    ) == XPLORE_NET
+    assert service.classify_service(
+        licensee="Rural WISP", carrier="other", plmn="", licence_category=" wbs ", tech="LTE",
+        band=3800, radio_maker=" 899a ",
+    ) == GENERIC_FWA
+
+
+@pytest.mark.parametrize(
+    ("plmn", "private"),
+    [
+        ("0000", True), ("00000", True), ("000000", True), ("001001", True), ("00101", True),
+        ("999999", True), ("99999", True), ("999425", True),
+        ("000", False), ("0", False), ("001", False), ("9990001", False), ("", False), (None, False),
+        ("302000", False), ("302101", False), ("610", False), ("1", False), ("100100", False),
+    ],
+)
+def test_private_plmn(plmn, private):
+    assert service.is_private_plmn(plmn) is private
+
+
+@pytest.mark.parametrize(
+    ("cell_id", "plmn"),
+    [
+        ("302101-00001-00000080641", "302101"), ("302000-12-3", "302000"), ("610-1-100", "610"),
+        ("40 -1-2", "40"), ("12345", ""), ("", ""), (None, ""),
+    ],
+)
+def test_plmn_prefix(cell_id, plmn):
+    assert normalize.plmn_prefix(cell_id) == plmn
+
+
+def test_shared_licensee_resolves_to_the_carrier_on_air():
+    assert normalize_carrier(ORION) == "other"
+    assert resolve_carrier(ORION, "302610") == "bell"
+    assert resolve_carrier(ORION, "302720") == "rogers"
+    assert resolve_carrier(ORION, "302999") == "other"
+    assert resolve_carrier(ORION) == "other"
+    # Everyone else is identified by name alone.
+    assert resolve_carrier(BELL, "302720") == "bell"
+    assert resolve_carrier(ROGERS, "302101") == "rogers"
+    assert resolve_carrier(XPLORE, "302000") == "other"
+
+
+def test_fixed_wireless_names_match_the_frontend():
+    assert service.FWA_GENERIC == ts_string_const(CARRIERS_TS, "FWA_LABEL")
+    assert service.FWA_PRIVATE == ts_string_const(CARRIERS_TS, "FWA_PRIVATE_LABEL")
+    assert build_tiles.FWA_TILE_CARRIER == ts_string_const(CARRIERS_TS, "FWA_TILE_CARRIER")
+    assert build_tiles.FWA_TILE_CARRIER not in CARRIER_IDS
+    assert {service.SERVICE_MOBILE, service.SERVICE_FWA} == ts_union("ServiceKind")
+    assert len(set(service.FWA_NETWORKS)) == len(service.FWA_NETWORKS) == 6
+
+
+# Whitehead, NS: the Seaside Wireless site that used to show as a Rogers mobile tower.
+WHITEHEAD = ("45.224170", "-61.184400")
+XPLORE_SITE = ("46.100000", "-64.800000")  # Xplore only, NB
+WISP_SITE = ("50.400000", "-104.600000")  # WBS licence, SK
+PRIVATE_SITE = ("53.700000", "-113.200000")  # private LTE, AB
+ORION_SITE = ("49.900000", "-97.100000")  # Bell and Rogers on the shared WCS licence, MB
+COGECO_SITE = ("44.300000", "-78.300000")  # Cogeco mobile 5G plus its fixed wireless, ON
+
+
+def fwa_rows() -> list[dict]:
+    """The base extract plus fixed wireless: four sites of their own and three shared towers."""
+    rows = base_rows()
+
+    def at(coords, province, location):
+        return {"latitude": coords[0], "longitude": coords[1], "province_code": province,
+                "location": location}
+
+    # Whitehead: one 20 MHz TDD-LTE carrier on two 3500 MHz blocks plus two WBS carriers, all
+    # filed recently. As a mobile site it would be "new".
+    whitehead = dict(licensee_name=ROGERS, upload_date="2026-11-20", technology="LTE",
+                     date_last_changed="2026-11-10", tx_power="27", downlink_allocation="75",
+                     tx_radio_manufacturer_code="899A", **at(WHITEHEAD, "NS", "Whitehead"))
+    for freq in ("3565", "3575"):
+        rows.append(row(licence_number="L-SEA-35", licence_category="3500B",
+                        cell_id="302101-00001-00000080641", physical_id="7", tx_frequency=freq,
+                        rx_frequency=freq, bandwidth="10", tx_ant_azimuth="90", **whitehead))
+    for i, freq in enumerate(("3660", "3690")):
+        rows.append(row(licence_number="L-SEA-WBS", licence_category="WBS",
+                        cell_id=f"302101-00001-0000008064{i + 2}", physical_id=str(i + 8),
+                        tx_frequency=freq, rx_frequency=freq, bandwidth="20",
+                        tx_ant_azimuth=str(210 + 120 * i), **whitehead))
+
+    # Bell Wireless Home Internet on Rogers' site D, filed after everything else there.
+    rows.append(row(licence_number="L-BELL-WHI", licence_category="3500B", cell_id="610-4-1",
+                    physical_id="41", date_last_changed="2026-11-22", tx_frequency="3475",
+                    rx_frequency="3475", bandwidth="20", tx_ant_azimuth="300",
+                    **at(SITE_D, "ON", "2 Side Rd")))
+
+    # An Xplore 5G NR panel on Videotron's tower (site B), which has no 5G of its own.
+    rows.append(row(licensee_name=XPLORE, licence_number="L-XPL-B", upload_date="2026-11-21",
+                    licence_category="3500B", technology="5GNR", cell_id="302000-7-1",
+                    physical_id="71", date_last_changed="2026-11-21", tx_frequency="3500",
+                    rx_frequency="3500", bandwidth="40", tx_ant_azimuth="45",
+                    **at(SITE_B, "QC", "3 Rue Test")))
+
+    # An Xplore site of its own: LTE on 2600 MHz and 5G NR on 3500 MHz, all recent.
+    for cell_id, category, tech, freq in (
+        ("302000-8-1", "BRS", "LTE", "2600"), ("302000-8-2", "3500B", "5GNR", "3520"),
+    ):
+        rows.append(row(licensee_name=XPLORE, licence_number=f"L-XPL-{category}",
+                        upload_date="2026-11-21", licence_category=category, technology=tech,
+                        cell_id=cell_id, physical_id="", date_last_changed="2026-11-21",
+                        tx_frequency=freq, rx_frequency=freq, bandwidth="20",
+                        **at(XPLORE_SITE, "NB", "9 Rural Rd")))
+
+    # A WISP on a WBS licence.
+    rows.append(row(licensee_name="Prairie Fixed Wireless Ltd.", licence_number="L-WISP",
+                    upload_date="2026-11-21", licence_category="WBS", cell_id="1-1",
+                    physical_id="", tx_frequency="3665", rx_frequency="3665", bandwidth="20",
+                    **at(WISP_SITE, "SK", "Grain elevator")))
+
+    # Private LTE: Dow by name, a mine by its test PLMN.
+    rows.append(row(licensee_name="Dow Chemical Canada ULC", licence_number="L-DOW",
+                    upload_date="2026-11-21", licence_category="BRS", cell_id="77-1",
+                    physical_id="", tx_frequency="2600", rx_frequency="2600", bandwidth="20",
+                    **at(PRIVATE_SITE, "AB", "Plant gate")))
+    rows.append(row(licensee_name="Northern Mine Corp.", licence_number="L-MINE",
+                    upload_date="2026-11-21", licence_category="PCS", cell_id="999999-1-1",
+                    physical_id="", tx_ant_azimuth="200", **at(PRIVATE_SITE, "AB", "Plant gate")))
+
+    # Orion's WCS licence carries Bell and Rogers cells, told apart by PLMN.
+    for cell_id, azimuth in (("302610-3-1", "0"), ("302720-3-1", "180")):
+        rows.append(row(licensee_name=ORION, licence_number="L-ORION", upload_date="2026-11-21",
+                        licence_category="WCS", cell_id=cell_id, physical_id="",
+                        tx_frequency="2355", rx_frequency="2355", bandwidth="10",
+                        tx_ant_azimuth=azimuth, **at(ORION_SITE, "MB", "5 Portage Ave")))
+
+    # Cogeco: mobile 5G NR next to LTE fixed wireless (3500 MHz, and a Telrad radio on 2600 MHz).
+    for cell_id, category, tech, freq, maker in (
+        ("9-1", "3500B", "5GNR", "3610", "661AF"), ("9-2", "3500B", "LTE", "3470", "661AF"),
+        ("9-3", "BRS", "LTE", "2610", "899A"),
+    ):
+        rows.append(row(licensee_name="Cogeco Connexion Inc.", licence_number=f"L-COG-{cell_id}",
+                        upload_date="2026-11-21", licence_category=category, technology=tech,
+                        cell_id=cell_id, physical_id="", tx_frequency=freq, rx_frequency=freq,
+                        bandwidth="20", tx_radio_manufacturer_code=maker,
+                        **at(COGECO_SITE, "ON", "7 Water St")))
+    return rows
+
+
+@pytest.fixture(scope="module")
+def fwa_run(tmp_path_factory) -> Path:
+    work = tmp_path_factory.mktemp("fwa")
+    zip_path, headers = write_zip(work, fwa_rows(), etag="fwa-789")
+    out_dir = work / "out"
+    code = build_data.main(
+        ["--zip", str(zip_path), "--headers", str(headers), "--out-dir", str(out_dir), "--workers", "1"]
+    )
+    assert code == 0
+    return out_dir
+
+
+def services(site: dict) -> dict[str, tuple]:
+    return {c["cellId"]: (c["carrier"], c["service"], c.get("fwaNetwork")) for c in site["cells"]}
+
+
+def tower_tile(out_dir: Path, site: dict, zoom: int = 12) -> tuple[dict, list[dict]]:
+    """A site's ``towers`` properties and ``sectors`` properties from the built archive."""
+    handle, reader = open_reader(out_dir / "towers.pmtiles")
+    try:
+        tile = build_tiles.read_tile(
+            reader, zoom, *build_tiles.lnglat_to_tile(site["lng"], site["lat"], zoom)
+        )
+    finally:
+        handle.close()
+    towers = {f["properties"]["id"]: f["properties"] for f in tile["towers"]["features"]}
+    sectors = [f["properties"] for f in tile.get("sectors", {}).get("features", [])
+               if f["properties"]["siteId"] == site["id"]]
+    return towers[site["id"]], sectors
+
+
+def test_fixed_wireless_load_accounting(tmp_path):
+    csv_path = write_csv(tmp_path / "site_data.csv", fwa_rows())
+    con = duckdb.connect(":memory:")
+    stats = normalize.load_cells(con, csv_path)
+    assert stats.cells == 45 and stats.fwa_cells == 12
+    assert stats.fwa_networks == {
+        "Seaside Wireless": 3, "Xplore": 3, "Bell Wireless Home Internet": 1,
+        "Cogeco Fixed Wireless": 2, "Private network": 2, "Fixed wireless": 1,
+    }
+    assert normalize.assign_sites(con) == 10
+    by_service = dict(con.execute("SELECT service, count(*) FROM cells GROUP BY 1").fetchall())
+    assert by_service == {"mobile": 33, "fwa": 12}
+    # Mobile cells never carry a network name; fixed wireless cells always do.
+    assert con.execute(
+        "SELECT count(*) FROM cells WHERE (service = 'fwa') <> (fwa_network IS NOT NULL)"
+    ).fetchone()[0] == 0
+    # The mobile cells are exactly the base extract's plus Orion's two and Cogeco's 5G.
+    assert dict(con.execute(
+        "SELECT carrier, count(*) FROM cells WHERE service = 'mobile' GROUP BY 1"
+    ).fetchall()) == {"bell": 5, "rogers": 4, "telus": 1, "videotron": 22, "cogeco": 1}
+    for (table,) in con.execute("SHOW TABLES").fetchall():
+        columns = {c[0] for c in con.execute(f"DESCRIBE {table}").fetchall()}
+        assert not columns & {"contact_name", "business_telephone", "email_address"}
+
+
+def test_seaside_site_is_fixed_wireless_only(fwa_run):
+    sites = all_sites(fwa_run)
+    assert len(sites) == 10
+    site = site_near(sites, WHITEHEAD)
+    assert site["id"] == "NS-4522417-6118440" and site["province"] == "NS"
+    assert site["hasMobile"] is False and site["hasFwa"] is True and site["fwaOnly"] is True
+    assert site["fwaNetwork"] == "Seaside Wireless"
+    # The shard record keeps the owner; only the map tiles hide it.
+    assert site["carriers"] == ["rogers"] and site["primaryCarrier"] == "rogers"
+    assert site["techs"] == ["LTE"] and site["bands"] == [3500, 3800]
+    assert site["cellCount"] == 3 and site["sectorCount"] == 3 and site["maxBwMhz"] == 20
+    assert site["status"] == ""
+    assert matches_interface(site, "SiteRecord")
+    assert services(site) == {
+        "302101-00001-00000080641": ("rogers", "fwa", "Seaside Wireless"),
+        "302101-00001-00000080642": ("rogers", "fwa", "Seaside Wireless"),
+        "302101-00001-00000080643": ("rogers", "fwa", "Seaside Wireless"),
+    }
+    main = cell_by_id(site, "302101-00001-00000080641")
+    assert main["txFreqMhz"] == 3570 and main["bwMhz"] == 20 and main["bandMhz"] == 3500
+    assert main["licensee"] == ROGERS and main["tech"] == "LTE"
+    assert {c["bandMhz"] for c in site["cells"] if c is not main} == {3800}
+    for cell_record in site["cells"]:
+        assert matches_interface(cell_record, "CellRecord")
+        assert list(cell_record).index("fwaNetwork") == list(cell_record).index("service") + 1
+
+
+def test_fixed_wireless_only_tile_properties(fwa_run):
+    site = site_near(all_sites(fwa_run), WHITEHEAD)
+    props, sectors = tower_tile(fwa_run, site)
+    assert props == {
+        "id": "NS-4522417-6118440", "shard": site["shard"], "lat": site["lat"], "lng": site["lng"],
+        "prov": "NS", "primary": "fwa", "carriers": ",fwa,", "techs": ",LTE,",
+        "bands": ",3500,3800,", "has5g": False, "hasMid5g": False, "outdoor": True, "struct": "T",
+        "maxHeight": 35, "maxBw": 20, "cells": 3, "sectors": 3, "status": "", "hasFwa": True,
+        "fwaOnly": True, "fwaNetwork": "Seaside Wireless",
+    }
+    assert isinstance(props["fwaOnly"], bool) and isinstance(props["hasFwa"], bool)
+    assert "rogers" not in props["carriers"] and "rogers" not in props["primary"]
+    # Its sectors keep the owner for colour-by-carrier's sake but are flagged.
+    assert sorted((s["carrier"], s["bandGroup"], s["azm"], s["fwa"]) for s in sectors) == [
+        ("rogers", "high", 90, True), ("rogers", "high", 210, True), ("rogers", "high", 330, True),
+    ]
+    assert {s["status"] for s in sectors} == {""}
+    # The site is in every zoom's tile, like any other.
+    for zoom in range(3, 13):
+        assert tower_tile(fwa_run, site, zoom)[0]["fwaOnly"] is True
+
+    for coords, network, carriers in (
+        (XPLORE_SITE, "Xplore", ["other"]), (WISP_SITE, "Fixed wireless", ["other"]),
+        (PRIVATE_SITE, "Private network", ["other"]),
+    ):
+        other = site_near(all_sites(fwa_run), coords)
+        assert other["fwaOnly"] is True and other["fwaNetwork"] == network
+        assert other["carriers"] == carriers
+        other_props, other_sectors = tower_tile(fwa_run, other)
+        assert other_props["carriers"] == ",fwa," and other_props["primary"] == "fwa"
+        assert other_props["fwaOnly"] is True and other_props["fwaNetwork"] == network
+        assert other_sectors and all(s["fwa"] is True for s in other_sectors)
+    # A fixed-wireless-only site is still described by what it transmits.
+    xplore_props = tower_tile(fwa_run, site_near(all_sites(fwa_run), XPLORE_SITE))[0]
+    assert xplore_props["techs"] == ",5GNR,LTE," and xplore_props["bands"] == ",2600,3500,"
+    assert xplore_props["has5g"] is True and xplore_props["hasMid5g"] is True
+
+
+def test_mobile_tower_with_fixed_wireless_stays_a_mobile_tower(fwa_run):
+    sites = all_sites(fwa_run)
+
+    # Site D: Rogers LTE 700 plus a Bell Wireless Home Internet cell.
+    site_d = site_near(sites, SITE_D)
+    assert services(site_d) == {
+        "720-2-1": ("rogers", "mobile", None),
+        "610-4-1": ("bell", "fwa", "Bell Wireless Home Internet"),
+    }
+    assert site_d["hasMobile"] is True and site_d["hasFwa"] is True and site_d["fwaOnly"] is False
+    assert site_d["fwaNetwork"] == "Bell Wireless Home Internet"
+    # The summary describes the mobile cell only; Bell does not operate a mobile cell here.
+    assert site_d["carriers"] == ["rogers"] and site_d["primaryCarrier"] == "rogers"
+    assert site_d["techs"] == ["LTE"] and site_d["bands"] == [700] and site_d["maxBwMhz"] == 5
+    assert site_d["cellCount"] == 2 and site_d["sectorCount"] == 2
+    assert "fwaNetwork" not in cell_by_id(site_d, "720-2-1")
+    assert matches_interface(site_d, "SiteRecord")
+    assert all(matches_interface(c, "CellRecord") for c in site_d["cells"])
+
+    props, sectors = tower_tile(fwa_run, site_d)
+    assert props["primary"] == "rogers" and props["carriers"] == ",rogers,"
+    assert props["bands"] == ",700," and props["techs"] == ",LTE," and props["maxBw"] == 5
+    assert props["hasFwa"] is True and props["fwaOnly"] is False
+    assert props["fwaNetwork"] == "Bell Wireless Home Internet" and props["cells"] == 2
+    assert sorted((s["carrier"], s["bandGroup"], s["fwa"]) for s in sectors) == [
+        ("bell", "high", True), ("rogers", "low", False),
+    ]
+
+    # Site B: Videotron LTE plus an Xplore 5G NR panel. No mobile 5G here.
+    site_b = site_near(sites, SITE_B)
+    assert site_b["carriers"] == ["videotron"] and site_b["techs"] == ["LTE"]
+    assert site_b["bands"] == [2100, 2600] and site_b["cellCount"] == 23
+    assert site_b["hasMobile"] and site_b["hasFwa"] and not site_b["fwaOnly"]
+    assert site_b["fwaNetwork"] == "Xplore"
+    assert services(site_b)["302000-7-1"] == ("other", "fwa", "Xplore")
+    props_b, sectors_b = tower_tile(fwa_run, site_b)
+    assert props_b["has5g"] is False and props_b["hasMid5g"] is False
+    assert props_b["carriers"] == ",videotron," and props_b["techs"] == ",LTE,"
+    xplore_sector = [s for s in sectors_b if s["fwa"]]
+    assert [(s["carrier"], s["bandGroup"], s["has5g"]) for s in xplore_sector] == [
+        ("other", "high", True),
+    ]
+
+    # Cogeco: 5G NR is mobile; LTE on 3500 MHz and the Telrad radio are fixed wireless.
+    cogeco = site_near(sites, COGECO_SITE)
+    assert services(cogeco) == {
+        "9-1": ("cogeco", "mobile", None),
+        "9-2": ("cogeco", "fwa", "Cogeco Fixed Wireless"),
+        "9-3": ("cogeco", "fwa", "Cogeco Fixed Wireless"),
+    }
+    assert cogeco["carriers"] == ["cogeco"] and cogeco["techs"] == ["5GNR"]
+    assert cogeco["bands"] == [3500] and cogeco["fwaNetwork"] == "Cogeco Fixed Wireless"
+
+    # Site A has no fixed wireless and is exactly what it was.
+    site_a = site_near(sites, SITE_A)
+    assert site_a["hasFwa"] is False and "fwaNetwork" not in site_a
+    assert site_a["carriers"] == ["bell", "rogers", "telus"] and site_a["cellCount"] == 6
+    assert tower_tile(fwa_run, site_a)[0]["carriers"] == ",bell,rogers,telus,"
+
+
+def test_orion_cells_belong_to_bell_and_rogers(fwa_run):
+    site = site_near(all_sites(fwa_run), ORION_SITE)
+    assert services(site) == {
+        "302610-3-1": ("bell", "mobile", None),
+        "302720-3-1": ("rogers", "mobile", None),
+    }
+    assert site["carriers"] == ["bell", "rogers"] and site["bands"] == [2300]
+    assert site["hasMobile"] is True and site["hasFwa"] is False and site["province"] == "MB"
+    assert {c["licensee"] for c in site["cells"]} == {ORION}
+    assert tower_tile(fwa_run, site)[0]["carriers"] == ",bell,rogers,"
+
+
+def test_fixed_wireless_in_meta_and_changelog(fwa_run):
+    sites = all_sites(fwa_run)
+    meta = json.loads((fwa_run / "meta.json").read_text(encoding="utf-8"))
+    stats = meta["stats"]
+    assert stats["totalSites"] == 10 and stats["totalCells"] == 45
+    assert stats["fwaOnlySites"] == 4 and stats["fwaCells"] == 12
+    assert stats["fwaOnlySites"] == sum(s["fwaOnly"] for s in sites.values())
+    assert stats["fwaCells"] == sum(
+        c["service"] == "fwa" for s in sites.values() for c in s["cells"]
+    )
+    # Carrier, band and 5G figures are mobile service only: Rogers gains Orion's cell, not Seaside's.
+    assert stats["byCarrier"] == {
+        "bell": {"sites": 3, "cells": 5},
+        "rogers": {"sites": 3, "cells": 4},
+        "telus": {"sites": 1, "cells": 1},
+        "videotron": {"sites": 1, "cells": 22},
+        "cogeco": {"sites": 1, "cells": 1},
+    }
+    assert stats["byBand"] == {
+        "700": 3, "850": 1, "1900": 2, "2100": 2, "2300": 2, "2600": 21, "3500": 2,
+    }
+    assert sum(stats["byBand"].values()) == stats["totalCells"] - stats["fwaCells"] == 33
+    assert stats["sitesWith5G"] == 2 and stats["sitesWithMidBand5G"] == 2  # site A and Cogeco
+    assert stats["outdoorSites"] == 9
+    assert stats["byProvince"]["NS"] == {"sites": 1, "cells": 3}
+    assert sum(row["cells"] for row in stats["byProvince"].values()) == 45
+
+    # Recently filed fixed wireless is not news: the changelog is the base extract's.
+    log = json.loads((fwa_run / "changelog.json").read_text(encoding="utf-8"))
+    assert log["counts"] == {
+        "newSites": 1, "upgradedSites": 1, "removedSites": 0, "new5GSites": 1, "newMidBand5GSites": 1,
+    }
+    site_a, site_d = site_near(sites, SITE_A), site_near(sites, SITE_D)
+    by_id = {e["siteId"]: e for e in log["entries"]}
+    assert set(by_id) == {site_a["id"], site_d["id"]}
+    new = by_id[site_d["id"]]
+    assert new["changeType"] == "new" and new["carriers"] == ["rogers"]
+    assert new["date"] == "2026-11-15" and new["addedBands"] == [700]
+    statuses = {s["id"]: s["status"] for s in sites.values() if s["status"]}
+    assert statuses == {site_a["id"]: "upgraded", site_d["id"]: "new"}
+    # A mixed tower's fixed wireless sector carries the tower's status, for the recent filter.
+    assert {s["status"] for s in tower_tile(fwa_run, site_d)[1]} == {"new"}
+
+    snap = changelog.read_snapshot(fwa_run / "snapshot_index.json.gz")
+    assert snap["version"] == changelog.SNAPSHOT_VERSION == 2 and snap["siteCount"] == 10
+    flagged = {sid for sid, e in snap["sites"].items() if e.get("fwaOnly")}
+    assert flagged == {s["id"] for s in sites.values() if s["fwaOnly"]}
+    entry_d = snap["sites"][site_d["id"]]
+    assert entry_d["carriers"] == ["rogers"] and entry_d["bands"] == [700]
+    assert entry_d["cellCount"] == 1 and "fwaOnly" not in entry_d
+    assert snap["sites"][site_near(sites, WHITEHEAD)["id"]]["carriers"] == ["rogers"]
+
+
+def test_bootstrap_ignores_fixed_wireless_cells():
+    cutoff = changelog.bootstrap_cutoff("2026-11-30")
+    fwa = dict(service="fwa", changed="2026-11-20")
+    # A site of nothing but recent fixed wireless is not a new site.
+    assert changelog.bootstrap_change(
+        bootstrap_site([cell(carrier="rogers", band=3500, **fwa), cell(carrier="rogers", band=3800, **fwa)]),
+        cutoff,
+    ) is None
+    # Fixed wireless 5G arriving on an existing mobile tower is not an upgrade.
+    assert changelog.bootstrap_change(
+        bootstrap_site([cell(), cell(band=1900), cell(carrier="other", tech="5GNR", band=3500, **fwa)]),
+        cutoff,
+    ) is None
+    # Old fixed wireless does not stop a recent mobile build from being new.
+    new = changelog.bootstrap_change(
+        bootstrap_site([cell(changed="2026-11-10"),
+                        cell(carrier="other", band=3800, service="fwa", changed="2019-01-01")]),
+        cutoff,
+    )
+    assert new.change_type == "new" and new.carriers == ["bell"] and new.added_bands == [700]
+
+
+def test_snapshot_diff_reports_mobile_service_only():
+    fwa = {"rogers": (["LTE"], [3500, 3800])}
+    previous = snapshot(
+        {
+            "ON-1": entry(),
+            "NS-1": entry(lat=45.2, lng=-61.2, province="NS", carriers=fwa, fwaOnly=True),
+            "NS-2": entry(lat=46.2, lng=-60.2, province="NS", carriers=fwa, fwaOnly=True),
+            "NS-3": entry(lat=44.2, lng=-65.2, province="NS", carriers=fwa, fwaOnly=True),
+            "ON-9": entry(lat=44.5, carriers={"bell": (["LTE"], [700])}),
+        },
+        "2026-10-31",
+    )
+    current = snapshot(
+        {
+            "ON-1": entry(),
+            # Still fixed wireless only, with more on air: nothing to report.
+            "NS-1": entry(lat=45.2, lng=-61.2, province="NS", fwaOnly=True,
+                          carriers={"rogers": (["5GNR", "LTE"], [3500, 3800])}),
+            # Mobile service arrives where there was only fixed wireless: a new site.
+            "NS-2": entry(lat=46.2, lng=-60.2, province="NS",
+                          carriers={"rogers": (["5GNR", "LTE"], [700, 3500])}),
+            # A fixed wireless site that did not exist before (NS-3 is gone, too).
+            "NS-4": entry(lat=47.0, lng=-60.5, province="NS", carriers=fwa, fwaOnly=True),
+            # Mobile service left; fixed wireless remains.
+            "ON-9": entry(lat=44.5, carriers={"bell": (["LTE"], [3500])}, fwaOnly=True),
+        },
+        "2026-11-30",
+    )
+    changes = {c.site_id: c for c in changelog.diff_snapshots(previous, current)}
+    assert {sid: c.change_type for sid, c in changes.items()} == {"NS-2": "new", "ON-9": "removed"}
+    assert changes["NS-2"].carriers == ["rogers"] and changes["NS-2"].gained_5g
+    assert changes["NS-2"].added_bands == [700, 3500]
+    assert changes["ON-9"].carriers == ["bell"] and changes["ON-9"].date == "2026-11-30"
+    assert changelog.statuses(changes.values()) == {"NS-2": "new"}
+
+    # A fixed wireless site that moved a few metres and went mobile is new, not an upgrade.
+    moved = snapshot({"NS-5": entry(lat=45.20005, lng=-61.2, province="NS",
+                                    carriers={"rogers": (["LTE"], [700])})}, "2026-11-30")
+    only_fwa = snapshot({"NS-1": previous["sites"]["NS-1"]}, "2026-10-31")
+    (change,) = changelog.diff_snapshots(only_fwa, moved)
+    assert change.site_id == "NS-5" and change.change_type == "new"
+
+
+def test_older_snapshots_are_not_diffed(fwa_run, tmp_path):
+    """A snapshot from before the fixed wireless split would report every Seaside site as removed."""
+    old = tmp_path / "snapshot_index.json.gz"
+    snap = changelog.read_snapshot(fwa_run / "snapshot_index.json.gz")
+    old.write_bytes(gzip.compress(json.dumps({**snap, "version": 1}).encode("utf-8")))
+    with pytest.raises(changelog.SnapshotVersionError, match="unsupported snapshot version"):
+        changelog.read_snapshot(old)
+    assert issubclass(changelog.SnapshotVersionError, ValueError)
+    assert pipeline.load_snapshot(str(old), "previous snapshot") is None
+    current = pipeline.load_snapshot(str(fwa_run / "snapshot_index.json.gz"), "previous snapshot")
+    assert current["siteCount"] == 10
+
+    # The build carries on without it and publishes the bootstrap changelog instead.
+    zip_path, headers = write_zip(tmp_path, fwa_rows(), etag="fwa-789")
+    out_dir = tmp_path / "out"
+    code = build_data.main(
+        ["--zip", str(zip_path), "--headers", str(headers), "--out-dir", str(out_dir),
+         "--previous-snapshot", str(old), "--workers", "1"]
+    )
+    assert code == 0
+    log = json.loads((out_dir / "changelog.json").read_text(encoding="utf-8"))
+    assert log["mode"] == "recent_modifications" and log["counts"]["removedSites"] == 0
+    assert changelog.read_snapshot(out_dir / "snapshot_index.json.gz")["version"] == 2
+
+
+def test_summary_cells_and_tower_properties():
+    mobile = {"carrier": "bell", "service": "mobile", "tech": "LTE", "bandMhz": 700}
+    whi = {"carrier": "bell", "service": "fwa", "fwaNetwork": "Bell Wireless Home Internet",
+           "tech": "LTE", "bandMhz": 3500}
+    xplore = {"carrier": "other", "service": "fwa", "fwaNetwork": "Xplore", "tech": "5GNR",
+              "bandMhz": 3500}
+    wisp = {"carrier": "other", "service": "fwa", "fwaNetwork": "Fixed wireless", "tech": "LTE",
+            "bandMhz": 3800}
+    assert normalize.summary_cells([mobile, whi, xplore]) == [mobile]
+    assert normalize.summary_cells([whi, xplore]) == [whi, xplore]
+    assert normalize.summary_cells([]) == []
+    assert normalize.dominant_fwa_network([mobile]) is None
+    assert normalize.dominant_fwa_network([mobile, whi]) == "Bell Wireless Home Internet"
+    # Most cells wins; a named network beats an unnamed one on a tie.
+    assert normalize.dominant_fwa_network([whi, xplore, xplore]) == "Xplore"
+    assert normalize.dominant_fwa_network([wisp, xplore]) == "Xplore"
+    assert normalize.dominant_fwa_network([wisp, wisp, xplore]) == "Fixed wireless"
+
+    # Fixed wireless 5G on a mobile tower is not mobile 5G.
+    assert build_tiles.site_flags({"cells": [mobile, xplore]}) == (False, False)
+    assert build_tiles.site_flags({"cells": [xplore, wisp]}) == (True, True)
+
+    site = synthetic_site(1, 45.22417, -61.1844, outdoor=True)
+    plain = build_tiles.tower_properties(site, five_g=False, mid_five_g=False)
+    assert plain["primary"] == "bell" and plain["carriers"] == ",bell,"
+    assert plain["hasFwa"] is False and plain["fwaOnly"] is False and "fwaNetwork" not in plain
+    assert list(plain)[-2:] == ["hasFwa", "fwaOnly"]
+
+    mixed = {**site, "hasFwa": True, "fwaNetwork": "Xplore"}
+    props = build_tiles.tower_properties(mixed, five_g=False, mid_five_g=False)
+    assert props["primary"] == "bell" and props["carriers"] == ",bell,"
+    assert props["hasFwa"] is True and props["fwaOnly"] is False and props["fwaNetwork"] == "Xplore"
+
+    seaside = {**site, "carriers": ["rogers"], "primaryCarrier": "rogers", "hasMobile": False,
+               "hasFwa": True, "fwaOnly": True, "fwaNetwork": "Seaside Wireless",
+               "bands": [3500, 3800], "status": "new"}
+    props = build_tiles.tower_properties(seaside, five_g=False, mid_five_g=False)
+    assert props["primary"] == "fwa" and props["carriers"] == ",fwa,"
+    assert props["fwaOnly"] is True and props["fwaNetwork"] == "Seaside Wireless"
+    assert props["bands"] == ",3500,3800,"
+    assert set(props) <= {field for layer in build_tiles.vector_layers() if layer["id"] == "towers"
+                          for field in layer["fields"]}
+
+    # When low-zoom tiles are thinned, any mobile site outranks any fixed-wireless-only one.
+    pico = synthetic_site(2, 45.3, -61.2, outdoor=False)
+    assert build_tiles._priority(pico, False, False) > build_tiles._priority(seaside, True, True)
 
 
 # --------------------------------------------------------------------------- #

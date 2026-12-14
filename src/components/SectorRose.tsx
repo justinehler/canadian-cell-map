@@ -5,7 +5,7 @@
  * beamwidth. Omnidirectional cells are rings at the centre.
  */
 import { type KeyboardEvent, type ReactNode, useMemo, useState } from 'react';
-import { BANDS, CARRIERS, sortCarriers } from '../data/carriers';
+import { BANDS, CARRIERS, FWA_COLOR, FWA_LABEL, isFwaCell, sortCarriers } from '../data/carriers';
 import { isOmniCell, resolveHorizBwDeg } from '../rf/antenna';
 import type { BandGroup, BandMhz, CarrierId, CellRecord } from '../types/tower';
 import { BAND_GROUP_SHORT } from '../utils/filters';
@@ -26,6 +26,8 @@ export interface SectorRoseProps {
 interface Wedge {
   key: string;
   carrier: CarrierId;
+  /** Built from fixed wireless cells: drawn in the fixed wireless colour, not the owner's. */
+  fwa: boolean;
   group: BandGroup | 'omni';
   azimuthDeg: number;
   beamwidthDeg: number;
@@ -92,6 +94,7 @@ function buildWedges(cells: readonly RoseCell[]): Wedge[] {
     wedges.push({
       key: `omni|${carrier}`,
       carrier,
+      fwa: members.every((m) => isFwaCell(m.cell)),
       group: 'omni',
       azimuthDeg: 0,
       beamwidthDeg: 360,
@@ -143,6 +146,7 @@ function buildWedges(cells: readonly RoseCell[]): Wedge[] {
         wedges.push({
           key: `${ring.group}|${carrier}|${Math.round(azimuth)}`,
           carrier,
+          fwa: cluster.every((m) => isFwaCell(m.cell)),
           group: ring.group,
           azimuthDeg: azimuth,
           beamwidthDeg: beamwidth,
@@ -158,7 +162,7 @@ function buildWedges(cells: readonly RoseCell[]): Wedge[] {
 }
 
 function describe(wedge: Wedge): string {
-  const carrier = CARRIERS[wedge.carrier].shortName;
+  const carrier = wedge.fwa ? FWA_LABEL : CARRIERS[wedge.carrier].shortName;
   const cells = `${wedge.indexes.length} ${wedge.indexes.length === 1 ? 'cell' : 'cells'}`;
   const bands = `${wedge.bands.join(' / ')} MHz`;
   if (wedge.group === 'omni') return `${carrier} omni, ${bands} (${cells})`;
@@ -222,7 +226,7 @@ export function SectorRose(props: SectorRoseProps): ReactNode {
         <line x1={C - R_OUTER} y1={C} x2={C + R_OUTER} y2={C} className="rose__axis" />
 
         {wedges.map((wedge) => {
-          const color = CARRIERS[wedge.carrier].color;
+          const color = wedge.fwa ? FWA_COLOR : CARRIERS[wedge.carrier].color;
           const isSelected = wedge.indexes.some((i) => selected.has(i));
           const isActive = isSelected || hovered === wedge.key || wedge.indexes.some((i) => highlight.has(i));
           const common = {

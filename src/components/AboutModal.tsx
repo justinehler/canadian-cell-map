@@ -68,7 +68,9 @@ export function AboutModal(props: { meta: DatasetMeta | null; onClose: () => voi
                 as of {formatDate(meta.dataDate)}.
               </>
             ) : null}{' '}
-            Antennas within 25 m are grouped into a single physical site.
+            Antennas within 25 m are grouped into a single physical site. Fixed wireless and private networks (such as
+            Rogers Seaside Wireless, Bell Wireless Home Internet, Xplore and WBS filings) are separated from mobile cell towers
+            and hidden by default.
           </p>
 
           <h3>Elevation</h3>

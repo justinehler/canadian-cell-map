@@ -11,6 +11,7 @@ export function makeCell(overrides: Partial<CellRecord> = {}): CellRecord {
   return {
     carrier: 'bell',
     licensee: 'Bell Mobility Inc.',
+    service: 'mobile',
     tech: 'LTE',
     cellId: '',
     pci: 1,
@@ -41,9 +42,34 @@ export function makeCell(overrides: Partial<CellRecord> = {}): CellRecord {
   };
 }
 
-export function makeSite(cells: CellRecord[], overrides: Partial<SiteRecord> = {}): SiteRecord {
+/** A fixed wireless cell: Seaside Wireless (Rogers) TDD-LTE on 3500 MHz unless overridden. */
+export function makeFwaCell(overrides: Partial<CellRecord> = {}): CellRecord {
+  return makeCell({
+    carrier: 'rogers',
+    licensee: 'Rogers Communications Canada Inc.',
+    service: 'fwa',
+    fwaNetwork: 'Seaside Wireless',
+    cellId: '302101-00001-00000080641',
+    txFreqMhz: 3570,
+    rxFreqMhz: 3570,
+    bandMhz: 3500,
+    bwMhz: 20,
+    txPowerDbm: 27,
+    rawTxPower: 27,
+    eirpDbm: 44,
+    dlAllocPct: 75,
+    antModel: 'TEST-FWA',
+    ...overrides,
+  });
+}
+
+/** Builds a site the way the ETL does: the summary fields describe its mobile cells when it has any. */
+export function makeSite(allCells: CellRecord[], overrides: Partial<SiteRecord> = {}): SiteRecord {
   const lat = overrides.lat ?? 51.0;
   const lng = overrides.lng ?? -114.0;
+  const mobile = allCells.filter((c) => c.service !== 'fwa');
+  const fwa = allCells.filter((c) => c.service === 'fwa');
+  const cells = mobile.length ? mobile : allCells;
   return {
     id: 'site-1',
     shard: `${Math.floor(lat * 4)}_${Math.floor(lng * 4)}`,
@@ -59,12 +85,16 @@ export function makeSite(cells: CellRecord[], overrides: Partial<SiteRecord> = {
     techs: [...new Set(cells.map((c) => c.tech))],
     bands: [...new Set(cells.map((c) => c.bandMhz))].sort((a, b) => a - b),
     maxBwMhz: Math.max(0, ...cells.map((c) => c.bwMhz)),
-    maxHeightM: Math.max(0, ...cells.map((c) => c.antHeightM)),
-    cellCount: cells.length,
-    sectorCount: new Set(cells.map((c) => c.azimuthDeg)).size,
+    maxHeightM: Math.max(0, ...allCells.map((c) => c.antHeightM)),
+    cellCount: allCells.length,
+    sectorCount: new Set(allCells.map((c) => c.azimuthDeg)).size,
+    hasMobile: mobile.length > 0,
+    hasFwa: fwa.length > 0,
+    fwaOnly: fwa.length > 0 && mobile.length === 0,
+    ...(fwa.length ? { fwaNetwork: fwa[0].fwaNetwork } : {}),
     status: '',
     latestChange: '2026-01-01',
-    cells,
+    cells: allCells,
     ...overrides,
   };
 }

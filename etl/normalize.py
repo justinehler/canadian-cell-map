@@ -26,6 +26,11 @@ What the live extract looks like (inspected December 2026, 2,202,467 rows):
   not trusted on its own: geometry decides.
 * Downtilt sign differs by licensee: most file downtilt as a negative elevation
   angle, Vidéotron / Freedom / Xplore file it as a positive number.
+* Not every cell is public mobile service: fixed wireless internet (Rogers'
+  Seaside Wireless, Bell Wireless Home Internet, Xplore, Cogeco) and private
+  networks are filed the same way. Each cell is tagged ``service = 'mobile' |
+  'fwa'`` by the rules in ``etl/service.py``; a site's summary fields describe
+  its mobile cells whenever it has any.
 
 Personal data in the extract (licensee contact name, phone, e-mail) is never
 loaded into any table.
@@ -43,7 +48,14 @@ from pathlib import Path
 import duckdb
 import numpy as np
 
-from etl.carriers import CARRIER_IDS, CARRIER_RANK, licensee_key, normalize_carrier
+from etl.carriers import CARRIER_IDS, CARRIER_RANK, licensee_key, resolve_carrier
+from etl.service import (
+    FWA_NETWORK_RANK,
+    FWA_NETWORKS,
+    SERVICE_FWA,
+    SERVICE_MOBILE,
+    classify_service,
+)
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -152,7 +164,8 @@ PLACEHOLDER_LOCATIONS = ("", ".", "..", "...", "....", "-", "N/A", "NA", "NOSTAT
 
 #: Columns we need, by ISED header name (the trailing ``*`` on some is dropped).
 REQUIRED_COLUMNS: tuple[str, ...] = (
-    "upload_date", "licence_number", "licensee_name", "location", "station_type",
+    "upload_date", "licence_number", "licence_category", "licensee_name", "location",
+    "station_type", "tx_radio_manufacturer_code",
     "technology", "cell_id", "physical_id", "province_code", "latitude", "longitude",
     "site_type", "structure_height", "structure_type", "date_last_changed",
     "tx_frequency", "rx_frequency", "bandwidth", "tx_power", "downlink_allocation",
@@ -182,6 +195,13 @@ def _band_group_case(expr: str) -> str:
     return f"CASE {expr} {whens} ELSE NULL END"
 
 
+def _fwa_network_case(expr: str) -> str:
+    whens = " ".join(
+        f"WHEN {rank} THEN '{name}'" for name, rank in FWA_NETWORK_RANK.items()
+    )
+    return f"CASE {expr} {whens} ELSE NULL END"
+
+
 def _tech_map_case(expr: str, mapping: dict[str, float]) -> str:
     whens = " ".join(f"WHEN '{tech}' THEN {value}" for tech, value in mapping.items())
     return f"CASE {expr} {whens} ELSE NULL END"
@@ -191,6 +211,12 @@ MACROS_SQL: tuple[str, ...] = (
     # Trim and drop stray quote characters left by the unescaped source quoting.
     """CREATE OR REPLACE MACRO clean_text(s) AS nullif(trim(replace(s, '"', '')), '')""",
     """CREATE OR REPLACE MACRO to_num(s) AS try_cast(clean_text(s) AS DOUBLE)""",
+    # First dash-separated token of a cell id: the PLMN for most licensees
+    # ("302720-65500-..."), the bare MNC for Bell ("610-56015-...").
+    """CREATE OR REPLACE MACRO plmn_prefix(s) AS CASE
+           WHEN contains(coalesce(clean_text(s), ''), '-')
+           THEN trim(split_part(clean_text(s), '-', 1))
+           ELSE '' END""",
     f"""CREATE OR REPLACE MACRO band_mhz(f) AS {_band_case("f")}""",
     f"""CREATE OR REPLACE MACRO band_group(b) AS {_band_group_case("b")}""",
     # Bandwidth to MHz. No cell channel exceeds 100 MHz below 6 GHz, and no
@@ -266,6 +292,11 @@ def band_for_freq(freq_mhz: float | None) -> int | None:
 
 def band_group(band_mhz: int) -> str | None:
     return BAND_GROUPS.get(band_mhz)
+
+
+def plmn_prefix(cell_id: str | None) -> str:
+    """PLMN prefix of a filed cell id (``""`` when the id has no dash-separated parts)."""
+    return _macros().execute("SELECT plmn_prefix(?::VARCHAR)", [cell_id]).fetchone()[0]
 
 
 def normalize_bandwidth(raw: float | None) -> float | None:
@@ -470,6 +501,8 @@ class LoadStats:
     rows_valid: int = 0
     rows_current: int = 0
     cells: int = 0
+    fwa_cells: int = 0
+    fwa_networks: dict[str, int] = field(default_factory=dict)
     data_date: str = ""
     power_rows: dict[str, int] = field(default_factory=dict)
     power_cells: dict[str, int] = field(default_factory=dict)
@@ -526,18 +559,21 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
     stats.rows_rejected = _load_raw(con, csv_path)
     stats.rows_total = con.execute("SELECT count(*) FROM raw").fetchone()[0]
 
-    # Licensee -> carrier, resolved in Python once per distinct name.
-    names = [row[0] for row in con.execute("SELECT DISTINCT licensee_name FROM raw").fetchall()]
+    # (Licensee, PLMN prefix) -> carrier, resolved in Python once per distinct pair.
+    # The PLMN only matters for licensees shared by two networks.
+    pairs = con.execute(
+        "SELECT DISTINCT licensee_name, plmn_prefix(cell_id) FROM raw"
+    ).fetchall()
     con.execute(
-        "CREATE OR REPLACE TABLE carrier_map (licensee_name VARCHAR, carrier VARCHAR, "
-        "licensee_key VARCHAR, carrier_rank INTEGER)"
+        "CREATE OR REPLACE TABLE carrier_map (licensee_name VARCHAR, plmn VARCHAR, "
+        "carrier VARCHAR, licensee_key VARCHAR, carrier_rank INTEGER)"
     )
     con.executemany(
-        "INSERT INTO carrier_map VALUES (?, ?, ?, ?)",
+        "INSERT INTO carrier_map VALUES (?, ?, ?, ?, ?)",
         [
-            (name, carrier, licensee_key(name), CARRIER_RANK[carrier])
-            for name in names
-            for carrier in [normalize_carrier(name)]
+            (name, plmn, carrier, licensee_key(name), CARRIER_RANK[carrier])
+            for name, plmn in pairs
+            for carrier in [resolve_carrier(name, plmn)]
         ],
     )
 
@@ -549,7 +585,9 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
             try_cast(clean_text(r.upload_date) AS DATE)              AS upload_date,
             coalesce(clean_text(r.licence_number), '')               AS licence_number,
             coalesce(clean_text(r.licensee_name), '')                AS licensee,
-            m.carrier, m.licensee_key, m.carrier_rank,
+            m.carrier, m.licensee_key, m.carrier_rank, m.plmn,
+            coalesce(upper(clean_text(r.licence_category)), '')      AS licence_category,
+            coalesce(upper(clean_text(r.tx_radio_manufacturer_code)), '') AS radio_maker,
             clean_text(r.technology)                                 AS tech,
             coalesce(clean_text(r.cell_id), '')                      AS cell_id,
             try_cast(to_num(r.physical_id) AS INTEGER)               AS pci,
@@ -588,6 +626,7 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
             to_num(r.tx_line_loss)                                   AS line_loss
         FROM raw r
         JOIN carrier_map m ON r.licensee_name IS NOT DISTINCT FROM m.licensee_name
+                          AND plmn_prefix(r.cell_id) = m.plmn
         WHERE clean_text(r.station_type) = 'FX' AND clean_text(r.technology) IN ({_tech_list_sql()})
         """
     )
@@ -617,6 +656,26 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
     if stats.rows_valid == 0:
         raise ValueError("no valid cellular rows found in the ISED extract")
     stats.data_date = str(con.execute("SELECT max(upload_date) FROM valid").fetchone()[0])
+
+    # Mobile or fixed wireless, resolved in Python once per distinct combination of
+    # the fields the rules read. Only fixed wireless combinations are stored.
+    service_columns = "licensee, carrier, plmn, licence_category, tech, band, radio_maker"
+    con.execute(
+        "CREATE OR REPLACE TABLE service_map (licensee VARCHAR, carrier VARCHAR, plmn VARCHAR, "
+        "licence_category VARCHAR, tech VARCHAR, band INTEGER, radio_maker VARCHAR, "
+        "fwa_rank INTEGER)"
+    )
+    fwa_combos = []
+    for combo in con.execute(f"SELECT DISTINCT {service_columns} FROM valid").fetchall():
+        licensee, carrier, plmn, category, tech, band, maker = combo
+        service, network = classify_service(
+            licensee=licensee, carrier=carrier, plmn=plmn, licence_category=category,
+            tech=tech, band=band, radio_maker=maker,
+        )
+        if service == SERVICE_FWA:
+            fwa_combos.append((*combo, FWA_NETWORK_RANK[network]))
+    if fwa_combos:
+        con.executemany("INSERT INTO service_map VALUES (?, ?, ?, ?, ?, ?, ?, ?)", fwa_combos)
 
     # Power unit per filing batch, from the whole upload history (more evidence).
     batches = [
@@ -681,10 +740,12 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
                is_omni(omni_flag, hbw, az)                               AS omni,
                power_unit(raw_power, b.unit)                             AS unit,
                power_dbm(raw_power, power_unit(raw_power, b.unit))       AS dbm,
-               coalesce(t.sign, 1.0)                                     AS tilt_sign
+               coalesce(t.sign, 1.0)                                     AS tilt_sign,
+               s.fwa_rank
         FROM windowed w
         LEFT JOIN power_batches b USING (licensee_key, upload_date)
         LEFT JOIN tilt_sign t USING (licensee_key)
+        LEFT JOIN service_map s USING ({service_columns})
         """
     )
     con.execute("DROP TABLE valid")
@@ -708,10 +769,14 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
         f"""
         CREATE OR REPLACE TABLE channels AS
         WITH blocks AS (
-            SELECT {cell_key}, tx_freq, max(bw_decl) AS bw, max(rx_freq) AS rx_freq
+            SELECT {cell_key}, tx_freq, max(bw_decl) AS bw, max(rx_freq) AS rx_freq,
+                   min(fwa_rank) AS fwa_rank
             FROM keyed GROUP BY ALL
         )
         SELECT {cell_key},
+               -- A cell is fixed wireless when any of its filed blocks is; the most
+               -- specific network name wins.
+               min(fwa_rank) AS fwa_rank,
                min(tx_freq) AS f_lo, max(tx_freq) AS f_hi,
                arg_min(bw, tx_freq) AS bw_lo, arg_max(bw, tx_freq) AS bw_hi,
                sum(bw) AS bw_sum, max(bw) AS bw_max, count(*) AS n_blocks,
@@ -732,7 +797,10 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
             ) = 1
         )
         SELECT
-            n.carrier, n.carrier_rank, n.licensee, n.tech, n.cell_id, n.pci, n.band, n.az_key,
+            n.carrier, n.carrier_rank, n.licensee,
+            CASE WHEN c.fwa_rank IS NULL THEN '{SERVICE_MOBILE}' ELSE '{SERVICE_FWA}' END AS service,
+            {_fwa_network_case("c.fwa_rank")}                               AS fwa_network,
+            n.tech, n.cell_id, n.pci, n.band, n.az_key,
             n.lat, n.lng, n.province, n.location, n.site_type, n.struct_type, n.struct_height,
             round((c.f_lo + c.f_hi) / 2.0, 3)                               AS tx_freq,
             coalesce(round((c.rx_lo + c.rx_hi) / 2.0, 3), 0.0)              AS rx_freq,
@@ -802,6 +870,13 @@ def load_cells(con: duckdb.DuckDBPyConnection, csv_path: Path) -> LoadStats:
     stats.power_cells = dict(
         con.execute("SELECT unit, count(*) FROM cells GROUP BY 1 ORDER BY 1").fetchall()
     )
+    stats.fwa_networks = dict(
+        con.execute(
+            f"SELECT fwa_network, count(*) FROM cells WHERE service = '{SERVICE_FWA}' "
+            "GROUP BY 1 ORDER BY 2 DESC, 1"
+        ).fetchall()
+    )
+    stats.fwa_cells = sum(stats.fwa_networks.values())
     return stats
 
 
@@ -830,7 +905,8 @@ def assign_sites(con: duckdb.DuckDBPyConnection, radius_m: float = CLUSTER_RADIU
 
 _CELL_QUERY_COLUMNS = (
     "site_idx", "lat", "lng", "province", "location", "site_type", "struct_type",
-    "struct_height", "carrier", "licensee", "tech", "cell_id", "pci", "tx_freq", "rx_freq",
+    "struct_height", "carrier", "licensee", "service", "fwa_network", "tech", "cell_id", "pci",
+    "tx_freq", "rx_freq",
     "band", "bw", "dbm", "raw_power", "unit", "eirp", "dl_alloc", "ant_type", "tx_ants",
     "rx_ants", "ant_height", "omni", "azimuth", "hbw", "vbw", "tilt", "gain", "line_loss",
     "ant_maker", "ant_model", "last_changed",
@@ -847,9 +923,13 @@ def _num(value: float | None, digits: int = 1) -> int | float:
 
 def cell_record(row: dict) -> dict:
     """``CellRecord`` (src/types/tower.ts) from one ``site_cells`` row."""
+    fwa = row["service"] == SERVICE_FWA
     return {
         "carrier": row["carrier"],
         "licensee": row["licensee"],
+        "service": SERVICE_FWA if fwa else SERVICE_MOBILE,
+        # Optional in the contract: present on fixed wireless cells only.
+        **({"fwaNetwork": row["fwa_network"]} if fwa else {}),
         "tech": row["tech"],
         "cellId": row["cell_id"],
         "pci": row["pci"],
@@ -897,15 +977,44 @@ def has_mid_band_5g(cells: Iterable[dict]) -> bool:
     return any(cell["tech"] == "5GNR" and cell["bandMhz"] in MID_BAND_5G_BANDS for cell in cells)
 
 
+def summary_cells(cells: Sequence[dict]) -> list[dict]:
+    """The cells a site's summary describes: its mobile cells, or all of them
+    when the site is fixed wireless only.
+
+    A Bell tower that also carries Bell Wireless Home Internet panels must not
+    claim 3500 MHz mobile coverage, while a Seaside or Xplore site still needs
+    carriers, bands and technologies of its own.
+    """
+    mobile = [cell for cell in cells if cell["service"] == SERVICE_MOBILE]
+    return mobile or list(cells)
+
+
+def dominant_fwa_network(cells: Iterable[dict]) -> str | None:
+    """Most common ``fwaNetwork`` among fixed wireless cells (None when there are none)."""
+    counts = Counter(cell["fwaNetwork"] for cell in cells if cell["service"] == SERVICE_FWA)
+    if not counts:
+        return None
+    return min(counts, key=lambda name: (-counts[name], FWA_NETWORK_RANK.get(name, len(FWA_NETWORKS))))
+
+
 def build_site(rows: Sequence[dict]) -> dict:
-    """``SiteRecord`` (with its cells) from the ``site_cells`` rows of one cluster."""
+    """``SiteRecord`` (with its cells) from the ``site_cells`` rows of one cluster.
+
+    ``carriers``, ``primaryCarrier``, ``techs``, ``bands`` and ``maxBwMhz`` come
+    from :func:`summary_cells`. Everything physical (position, structure, height,
+    cell and sector counts) covers every cell on the structure.
+    """
     cells = [cell_record(row) for row in rows]
+    summary = summary_cells(cells)
+    fwa_network = dominant_fwa_network(cells)
+    has_fwa = fwa_network is not None
+    has_mobile = any(cell["service"] == SERVICE_MOBILE for cell in cells)
     coords = sorted({(row["lat"], row["lng"]) for row in rows})
     lat = round(sum(c[0] for c in coords) / len(coords), 6)
     lng = round(sum(c[1] for c in coords) / len(coords), 6)
     province = _mode(row["province"] for row in rows if row["province"])
 
-    carrier_counts = Counter(cell["carrier"] for cell in cells)
+    carrier_counts = Counter(cell["carrier"] for cell in summary)
     carriers = sorted(carrier_counts, key=lambda c: (-carrier_counts[c], CARRIER_RANK[c]))
     outdoor_rows = [row for row in rows if row["site_type"] == "O"]
     site_types = {row["site_type"] for row in rows}
@@ -925,12 +1034,17 @@ def build_site(rows: Sequence[dict]) -> dict:
         "structHeightM": _num(max(row["struct_height"] for row in rows)),
         "carriers": carriers,
         "primaryCarrier": carriers[0],
-        "techs": sorted({cell["tech"] for cell in cells}, key=TECH_RANK.__getitem__),
-        "bands": sorted({cell["bandMhz"] for cell in cells}),
-        "maxBwMhz": max(cell["bwMhz"] for cell in cells),
+        "techs": sorted({cell["tech"] for cell in summary}, key=TECH_RANK.__getitem__),
+        "bands": sorted({cell["bandMhz"] for cell in summary}),
+        "maxBwMhz": max(cell["bwMhz"] for cell in summary),
         "maxHeightM": max(cell["antHeightM"] for cell in cells),
         "cellCount": len(cells),
         "sectorCount": len(sectors),
+        "hasMobile": has_mobile,
+        "hasFwa": has_fwa,
+        "fwaOnly": has_fwa and not has_mobile,
+        # Optional in the contract: present when the site has fixed wireless cells.
+        **({"fwaNetwork": fwa_network} if has_fwa else {}),
         "status": "",
         "latestChange": max(cell["lastChanged"] for cell in cells),
         "cells": cells,
@@ -983,6 +1097,8 @@ __all__ = [
     "CLUSTER_RADIUS_M",
     "FIVE_G_TECHS",
     "MID_BAND_5G_BANDS",
+    "SERVICE_FWA",
+    "SERVICE_MOBILE",
     "SHARD_STEP_DEG",
     "TECH_RANK",
     "LoadStats",
@@ -996,13 +1112,16 @@ __all__ = [
     "classify_power_batches",
     "cluster_points",
     "dedupe_site_ids",
+    "dominant_fwa_network",
     "has_5g",
     "has_mid_band_5g",
     "iter_sites",
     "load_cells",
     "normalize_bandwidth",
     "normalize_power",
+    "plmn_prefix",
     "read_header",
     "shard_for",
     "site_id_for",
+    "summary_cells",
 ]

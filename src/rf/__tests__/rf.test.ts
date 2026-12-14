@@ -4,10 +4,17 @@ import {
   BAND_LIST,
   CARRIERS,
   CARRIER_IDS,
+  FWA_COLOR,
+  cellColor,
   cellServesCarriers,
   contrastRatio,
   expandCarriersWithMocn,
+  fwaCellHint,
+  fwaOperatorLabel,
+  fwaOperatorLabels,
+  fwaSiteLabel,
   isMocnServed,
+  isSummaryCell,
   numerologyFor,
   siteTypeLabel,
   structureTypeLabel,
@@ -65,7 +72,7 @@ import {
   lngLatToWorldPixel,
 } from '../terrain';
 import { createRfMessageHandler } from '../workerHandler';
-import { eastKm, makeCell, makeSite, syntheticTerrain, syntheticTileLoader } from './fixtures';
+import { eastKm, makeCell, makeFwaCell, makeSite, syntheticTerrain, syntheticTileLoader } from './fixtures';
 
 const LAT0 = 51.0;
 const LNG0 = -114.0;
@@ -256,6 +263,24 @@ describe('sector lobe geometry', () => {
     const filtered = buildSiteSectorGeoJSON(multi, { carriers: ['rogers'], bands: [3500] });
     expect(filtered.features).toHaveLength(3);
     expect(filtered.features.every((f) => f.properties.carrier === 'rogers')).toBe(true);
+  });
+
+  it('draws lobes for mobile cells only, and fixed wireless sites in their own colour', () => {
+    const whi = makeFwaCell({ carrier: 'bell', licensee: 'Bell Mobility Inc.', fwaNetwork: 'Bell Wireless Home Internet', azimuthDeg: 200 });
+    const mixed = makeSite([makeCell({ azimuthDeg: 90 }), whi]);
+    const lobes = buildSiteSectorGeoJSON(mixed, { radiusKm: 1 });
+    expect(lobes.features).toHaveLength(1);
+    expect(lobes.features[0].properties.cellIndexes).toEqual([0]);
+    expect(lobes.features[0].properties.color).toBe(CARRIERS.bell.color);
+    // The cell itself can still be outlined when its table row is picked.
+    expect(buildSectorLobeFeature(mixed, whi, 1).properties.color).toBe(FWA_COLOR);
+    expect(buildDowntiltFootprintFeatures(mixed, whi).features[0].properties.color).toBe(FWA_COLOR);
+
+    const seaside = makeSite([makeFwaCell({ azimuthDeg: 90 }), makeFwaCell({ azimuthDeg: 270, cellId: 's2' })]);
+    const fwaLobes = buildSiteSectorGeoJSON(seaside, { radiusKm: 1 });
+    expect(fwaLobes.features).toHaveLength(2);
+    expect(fwaLobes.features.every((f) => f.properties.color === FWA_COLOR)).toBe(true);
+    expect(buildSiteSectorGeoJSON(seaside, { radiusKm: 1, groupBy: 'band' }).features[0].properties.color).toBe(BANDS[3500].color);
   });
 
   it('joins azimuths across the 0°/360° wrap', () => {
@@ -762,6 +787,40 @@ describe('carriers and bands', () => {
     expect(isMocnServed('rogers', 'telus')).toBe(false);
   });
 
+  it('keeps fixed wireless apart from the carrier that owns it', () => {
+    const seaside = makeFwaCell();
+    const whi = makeFwaCell({ carrier: 'bell', licensee: 'Bell Mobility Inc.', fwaNetwork: 'Bell Wireless Home Internet' });
+    const xplore = makeFwaCell({ carrier: 'other', licensee: 'Xplore Inc.', fwaNetwork: 'Xplore' });
+    const wisp = makeFwaCell({ carrier: 'other', licensee: 'ABC Internet Inc,', fwaNetwork: 'Fixed wireless' });
+    const dow = makeFwaCell({ carrier: 'other', licensee: 'Dow Chemical Canada ULC', fwaNetwork: 'Private network' });
+
+    expect(cellColor(seaside)).toBe(FWA_COLOR);
+    expect(cellColor(makeCell({ carrier: 'rogers' }))).toBe(CARRIERS.rogers.color);
+    expect(Object.values(CARRIERS).every((c) => c.color !== FWA_COLOR)).toBe(true);
+    expect(contrastRatio(FWA_COLOR, '#FFFFFF')).toBeGreaterThanOrEqual(4.5);
+
+    expect(fwaOperatorLabel(seaside)).toBe('Seaside Wireless (owned by Rogers)');
+    expect(fwaOperatorLabel(whi)).toBe('Bell Wireless Home Internet');
+    expect(fwaOperatorLabel(xplore)).toBe('Xplore');
+    expect(fwaOperatorLabel(wisp)).toBe('ABC Internet Inc');
+    expect(fwaOperatorLabel(dow)).toBe('Dow Chemical Canada ULC');
+    expect(fwaOperatorLabels([makeCell(), xplore, seaside, xplore])).toEqual(['Xplore', 'Seaside Wireless (owned by Rogers)']);
+    for (const label of fwaOperatorLabels([seaside, whi])) expect(label).not.toMatch(/Fido|Chatr|Virgin|Lucky/);
+
+    expect(fwaSiteLabel('Seaside Wireless')).toBe('Fixed wireless: Seaside Wireless');
+    expect(fwaSiteLabel('Fixed wireless')).toBe('Fixed wireless');
+    expect(fwaSiteLabel('Private network')).toBe('Private network');
+    expect(fwaSiteLabel(undefined)).toBe('Fixed wireless');
+    expect(fwaCellHint(whi)).toBe('Bell Wireless Home Internet: fixed wireless, not for phones');
+    expect(fwaCellHint(dow)).toBe('Dow Chemical Canada ULC: private network, not for phones');
+
+    // Summary cells: mobile ones on a mixed tower, everything on a fixed-wireless-only site.
+    const mixed = makeSite([makeCell(), whi]);
+    expect(mixed.cells.filter(isSummaryCell(mixed))).toEqual([mixed.cells[0]]);
+    const only = makeSite([seaside, xplore]);
+    expect(only.cells.filter(isSummaryCell(only))).toHaveLength(2);
+  });
+
   it('describes every carrier with a distinct, legible colour', () => {
     const ids: CarrierId[] = ['bell', 'rogers', 'telus', 'videotron', 'sasktel', 'eastlink', 'tbaytel', 'cogeco', 'sogetel', 'other'];
     expect([...CARRIER_IDS].sort()).toEqual([...ids].sort());
@@ -1016,6 +1075,46 @@ describe('tower heatmap', () => {
     expect(none.rgba.every((v) => v === 0)).toBe(true);
   });
 
+  it('leaves fixed wireless cells out of a mobile tower\'s coverage', async () => {
+    // Bell Wireless Home Internet panel on the same tower, stronger than any mobile sector.
+    const whi = makeFwaCell({ carrier: 'bell', licensee: 'Bell Mobility Inc.', fwaNetwork: 'Bell Wireless Home Internet', azimuthDeg: 210, eirpDbm: 72, cellId: 'whi' });
+    const mixed = makeSite([...site.cells, whi]);
+    expect(mixed.hasMobile && mixed.hasFwa && !mixed.fwaOnly).toBe(true);
+    expect(mixed.bands).toEqual(site.bands);
+
+    const request = { radiusKm: 5, gridSize: 96 };
+    const mobile = await computeTowerHeatmap({ site, ...request }, { terrain: flat() });
+    const result = await computeTowerHeatmap({ site: mixed, ...request }, { terrain: flat() });
+    expect(result.carrierCount).toBe(4);
+    expect(result.rgba).toEqual(mobile.rgba);
+
+    // The only 3500 MHz cell on the tower is fixed wireless, so there is no 3500 MHz mobile coverage to draw.
+    const fwaBand = await computeTowerHeatmap({ site: mixed, ...request, bandFilter: [3500] }, { terrain: flat() });
+    expect(fwaBand.empty).toBe(true);
+  });
+
+  it('still computes coverage for a fixed-wireless-only site', async () => {
+    const seaside = makeSite(
+      [
+        makeFwaCell({ azimuthDeg: 90, cellId: 's1' }),
+        makeFwaCell({ azimuthDeg: 270, bandMhz: 3800, txFreqMhz: 3660, rxFreqMhz: 3660, cellId: 's2' }),
+      ],
+      { id: 'seaside-whitehead' },
+    );
+    expect(seaside.fwaOnly).toBe(true);
+    expect(seaside.primaryCarrier).toBe('rogers');
+
+    const result = await computeTowerHeatmap({ site: seaside, radiusKm: 3, gridSize: 96 }, { terrain: flat() });
+    expect(result.empty).toBe(false);
+    expect(result.carrierCount).toBe(2);
+    expect(alphaAt(result, 0.1, 0)).toBeGreaterThan(0);
+    expect(alphaAt(result, -0.1, 0)).toBeGreaterThan(0);
+
+    const east = await computeTowerHeatmap({ site: seaside, radiusKm: 3, gridSize: 96, bandFilter: [3500] }, { terrain: flat() });
+    expect(east.carrierCount).toBe(1);
+    expect(alphaAt(east, 0.3, 0)).toBeGreaterThan(alphaAt(east, -0.3, 0));
+  });
+
   it('degrades to smooth ground when terrain is unavailable', async () => {
     const offline = new TerrainStore({ loader: async () => null });
     const result = await computeTowerHeatmap({ site, radiusKm: 3, gridSize: 64 }, { terrain: offline });
@@ -1222,6 +1321,40 @@ describe('pin analysis', () => {
     expect(calls).toEqual([12, 35]);
     expect(result.sitesInRange).toBe(3);
     await expect(analyzePinLocation({ ...pin }, { terrain: flat() })).rejects.toThrow(/sites/);
+  });
+
+  it('ignores fixed wireless cells and fixed-wireless-only sites', async () => {
+    // A Seaside Wireless site 400 m away, pointed straight at the pin (Whitehead, NS).
+    const seaside = siteAt('seaside-whitehead', 45, 0.4, [
+      makeFwaCell({ azimuthDeg: facing(45), cellId: 's1' }),
+      makeFwaCell({ azimuthDeg: facing(45), bandMhz: 3800, txFreqMhz: 3660, rxFreqMhz: 3660, cellId: 's2' }),
+    ]);
+    expect(seaside.fwaOnly).toBe(true);
+    const alone = await analyzePinLocation({ ...pin, sites: [seaside] }, { terrain: flat() });
+    expect(alone.best).toBeNull();
+    expect(alone.sectors).toEqual([]);
+    expect(alone.bestByCarrier).toEqual({});
+    expect(alone.sitesInRange).toBe(0);
+    // Not even when Rogers is asked for by name.
+    const rogersOnly = await analyzePinLocation({ ...pin, sites: [seaside], carriers: ['rogers'] }, { terrain: flat() });
+    expect(rogersOnly.bestByCarrier).toEqual({});
+
+    // The Bell tower again, now with a Bell Wireless Home Internet panel stronger than its mobile sectors.
+    const mixed = siteAt('bell-west', 270, 1.2, [
+      ...bellSite.cells,
+      makeFwaCell({ carrier: 'bell', licensee: 'Bell Mobility Inc.', fwaNetwork: 'Bell Wireless Home Internet', azimuthDeg: facing(270), eirpDbm: 75, cellId: 'whi' }),
+    ]);
+    const baseline = await analyzePinLocation({ ...pin, sites }, { terrain: flat() });
+    const result = await analyzePinLocation({ ...pin, sites: [mixed, rogersSite, telusSite, farSite, seaside] }, { terrain: flat() });
+    expect(result.sitesInRange).toBe(3);
+    expect(result.sectorsEvaluated).toBe(baseline.sectorsEvaluated);
+    expect(result.sectors.every((s) => s.cellId !== 'whi' && s.siteId !== 'seaside-whitehead')).toBe(true);
+    expect(result.sectors.every((s) => !(s.carrier === 'bell' && s.bandMhz === 3500))).toBe(true);
+    // Fixed wireless neither serves nor interferes: every estimate matches the mobile-only run.
+    const summary = (r: typeof result) => r.sectors.map((s) => [s.siteId, s.cellId, s.rsrpDbm, s.sinrDb, s.qualityScore]);
+    expect(summary(result)).toEqual(summary(baseline));
+    expect(result.bestByCarrier.rogers!.best.siteId).toBe('rogers-north');
+    expect(result.bestByCarrier.bell!.aggregate).toEqual(baseline.bestByCarrier.bell!.aggregate);
   });
 
   it('reports an empty result where nothing is in range', async () => {

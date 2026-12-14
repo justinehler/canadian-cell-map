@@ -10,7 +10,7 @@
  * resampled into an RGBA image aligned to Web Mercator.
  */
 import type { BandMhz, CarrierId, RadioTech, SiteRecord } from '../types/tower';
-import { getBand } from '../data/carriers';
+import { getBand, isSummaryCell } from '../data/carriers';
 import { EARTH_RADIUS_KM, EFFECTIVE_EARTH_RADIUS_M, SLA_V_DB, A_MAX_DB, angleDiffDeg, horizontalAttenuationDb } from './antenna';
 import { type EngineDeps, engineNow, throwIfCancelled } from './engine';
 import {
@@ -170,6 +170,11 @@ function rampLut(mode: HeatmapMode): Uint8ClampedArray {
 /* Request                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Coverage is computed for the site's mobile cells. Fixed wireless cells on a
+ * mobile tower are left out; a fixed-wireless-only site is computed from its
+ * fixed wireless cells, so the tool still works on a site opened on purpose.
+ */
 export interface HeatmapRequest {
   site: SiteRecord;
   /** Only include cells licensed to these carriers (null / empty = all). */
@@ -311,7 +316,8 @@ function emptyResult(
  * Compute a coverage raster for one site.
  *
  * Each pixel is the best signal (or best quality score) among the site's
- * cells that pass the filters. Rejects with `RfCancelledError` if
+ * cells that pass the filters: mobile cells, or fixed wireless cells when the
+ * site has no mobile ones. Rejects with `RfCancelledError` if
  * `deps.isCancelled` turns true.
  */
 export async function computeTowerHeatmap(request: HeatmapRequest, deps: EngineDeps): Promise<HeatmapResult> {
@@ -326,8 +332,10 @@ export async function computeTowerHeatmap(request: HeatmapRequest, deps: EngineD
   const carrierFilter = request.carrierFilter?.length ? new Set(request.carrierFilter) : null;
   const bandFilter = request.bandFilter?.length ? new Set(request.bandFilter) : null;
   const techFilter = request.techFilter?.length ? new Set(request.techFilter) : null;
+  const inService = isSummaryCell(site);
   const carriers = buildLogicalCarriers(site.cells).filter(
     ({ cell }) =>
+      inService(cell) &&
       (!carrierFilter || carrierFilter.has(cell.carrier)) &&
       (!bandFilter || bandFilter.has(cell.bandMhz)) &&
       (!techFilter || techFilter.has(cell.tech)),

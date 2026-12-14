@@ -6,7 +6,7 @@ import { ChevronDown, ChevronUp, LocateFixed, Search, SlidersHorizontal, X } fro
 import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { BAND_LIST, BANDS, CARRIERS } from '../data/carriers';
 import type { BandMhz, CarrierId, DatasetMeta } from '../types/tower';
-import { type FilterState, type TechFilter, activeFilterCount } from '../utils/filters';
+import { DEFAULT_FILTERS, type FilterState, type TechFilter, activeFilterCount } from '../utils/filters';
 import { formatDate, formatInt } from '../utils/format';
 import { type PlaceResult, locateUser, parseCoordinates, searchPlaces } from '../utils/geocode';
 import type { FlyTarget } from './MapView';
@@ -111,7 +111,7 @@ export function FilterBar(props: FilterBarProps): ReactNode {
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => onFiltersChange({ ...filters, carriers: [], bands: [], tech: 'all', outdoorOnly: false, recentOnly: false })}
+                onClick={() => onFiltersChange({ ...DEFAULT_FILTERS, mocn: filters.mocn })}
               >
                 Reset filters
               </button>
@@ -167,6 +167,12 @@ export function FilterBar(props: FilterBarProps): ReactNode {
         <div className="field field--switches">
           <Switch label="Outdoor only" checked={filters.outdoorOnly} onChange={(outdoorOnly) => set({ outdoorOnly })} />
           <Switch label="Recent changes" checked={filters.recentOnly} onChange={(recentOnly) => set({ recentOnly })} />
+          <Switch
+            label="Fixed wireless"
+            title="Show fixed wireless internet and private network sites, which mobile phones cannot use"
+            checked={filters.fwa}
+            onChange={(fwa) => set({ fwa })}
+          />
         </div>
       </div>
     </section>

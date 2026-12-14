@@ -1,6 +1,7 @@
 /** Small shared controls: segmented buttons, switches, panel shell, copy button. */
 import { Check, Copy, X } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { FWA_COLOR } from '../data/carriers';
 import { copyText } from '../utils/format';
 
 export interface SegmentedOption<T extends string> {
@@ -46,12 +47,14 @@ export function Switch(props: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
+  title?: string;
 }): ReactNode {
   return (
     <button
       type="button"
       role="switch"
       className="switch"
+      title={props.title}
       aria-checked={props.checked}
       disabled={props.disabled}
       onClick={() => props.onChange(!props.checked)}
@@ -125,4 +128,9 @@ export function Drawer(props: {
 
 export function CarrierDot(props: { color: string }): ReactNode {
   return <span className="dot" style={{ background: props.color }} aria-hidden="true" />;
+}
+
+/** Hollow counterpart of {@link CarrierDot}, matching fixed wireless sites on the map. */
+export function FwaDot(): ReactNode {
+  return <span className="dot dot--fwa" style={{ borderColor: FWA_COLOR }} aria-hidden="true" />;
 }

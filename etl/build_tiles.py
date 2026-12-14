@@ -4,8 +4,13 @@ Layers
 ------
 ``towers``  (z3..z12, Point)   one feature per physical site.
 ``sectors`` (z11..z12, Polygon) one radiation-lobe polygon per
-            (site, carrier, band group, sector azimuth), or a small circle for
-            omnidirectional antennas.
+            (site, service, carrier, band group, sector azimuth), or a small
+            circle for omnidirectional antennas.
+
+Fixed wireless is kept apart from mobile service in both layers. A site with no
+mobile cells is written with ``carriers = ",fwa,"`` and ``primary = "fwa"`` so
+that no carrier filter can match it, and a sector built from fixed wireless
+cells carries ``fwa = true``. The map hides both unless asked to show them.
 
 MapLibre overzooms z12 for anything closer. Tiles are encoded in parallel with
 ``mapbox_vector_tile`` and written in ascending tile-id (Hilbert) order, which
@@ -28,7 +33,8 @@ from pmtiles.tile import Compression, TileType, zxy_to_tileid
 from pmtiles.writer import Writer
 from shapely.geometry import Point, Polygon
 
-from etl.normalize import BAND_GROUPS, FIVE_G_TECHS, has_5g, has_mid_band_5g
+from etl.normalize import BAND_GROUPS, FIVE_G_TECHS, has_5g, has_mid_band_5g, summary_cells
+from etl.service import SERVICE_FWA
 
 MIN_ZOOM = 3
 MAX_ZOOM = 12
@@ -51,6 +57,9 @@ LOBE_POINTS = 11  # + apex = 12 vertices
 OMNI_POINTS = 12
 _BAND_GROUP_ORDER = {"low": 0, "mid": 1, "high": 2}
 
+#: Value of ``primary`` and the only member of ``carriers`` on a fixed-wireless-only site.
+FWA_TILE_CARRIER = "fwa"
+
 _M_PER_DEG_LAT = 111_320.0
 _MVT_OPTIONS = {"y_coord_down": True, "extents": EXTENT}
 
@@ -71,15 +80,21 @@ def _wrap(values: Sequence) -> str:
 
 
 def tower_properties(site: Mapping, *, five_g: bool, mid_five_g: bool) -> dict:
-    """Properties of a ``towers`` feature."""
-    return {
+    """Properties of a ``towers`` feature.
+
+    On a fixed-wireless-only site ``primary`` and ``carriers`` name the
+    pseudo-carrier ``fwa`` instead of the owner, so selecting Rogers never
+    lights up a Seaside Wireless site. The owner stays in the site's cells.
+    """
+    fwa_only = bool(site["fwaOnly"])
+    properties = {
         "id": site["id"],
         "shard": site["shard"],
         "lat": site["lat"],
         "lng": site["lng"],
         "prov": site["province"],
-        "primary": site["primaryCarrier"],
-        "carriers": _wrap(site["carriers"]),
+        "primary": FWA_TILE_CARRIER if fwa_only else site["primaryCarrier"],
+        "carriers": _wrap([FWA_TILE_CARRIER] if fwa_only else site["carriers"]),
         "techs": _wrap(site["techs"]),
         "bands": _wrap(site["bands"]),
         "has5g": five_g,
@@ -91,40 +106,56 @@ def tower_properties(site: Mapping, *, five_g: bool, mid_five_g: bool) -> dict:
         "cells": site["cellCount"],
         "sectors": site["sectorCount"],
         "status": site["status"],
+        "hasFwa": bool(site["hasFwa"]),
+        "fwaOnly": fwa_only,
     }
+    if site.get("fwaNetwork"):
+        properties["fwaNetwork"] = site["fwaNetwork"]
+    return properties
 
 
 def site_flags(site: Mapping) -> tuple[bool, bool]:
-    """``(has5g, hasMid5g)`` for a site that still carries its cells."""
-    return has_5g(site["cells"]), has_mid_band_5g(site["cells"])
+    """``(has5g, hasMid5g)`` for a site that still carries its cells.
+
+    Judged on the cells the site summary describes, so fixed wireless 5G on a
+    mobile tower (an Xplore panel on a Bell site) does not count as mobile 5G.
+    """
+    cells = summary_cells(site["cells"])
+    return has_5g(cells), has_mid_band_5g(cells)
 
 
 def aggregate_sectors(site: Mapping) -> list[dict]:
     """Collapse a site's cells into sector features.
 
-    Cells are grouped by (carrier, band group) and, within a group, by azimuth to
-    the nearest 10 degrees (or "omni"). Each group keeps the azimuth, beamwidth
-    and EIRP of its strongest cell.
+    Cells are grouped by (service, carrier, band group) and, within a group, by
+    azimuth to the nearest 10 degrees (or "omni"). Each group keeps the azimuth,
+    beamwidth and EIRP of its strongest cell. Mobile and fixed wireless cells
+    never share a sector, so ``fwa`` is exact. ``status`` repeats the site's
+    change status (set once the changelog is known) for the recent-changes filter.
     """
     best: dict[tuple, dict] = {}
     five_g: dict[tuple, bool] = {}
     for cell in site["cells"]:
         group = BAND_GROUPS[cell["bandMhz"]]
         bucket = "omni" if cell["omni"] else round(cell["azimuthDeg"] / 10.0) % 36
-        key = (cell["carrier"], group, bucket)
+        key = (cell["service"] == SERVICE_FWA, cell["carrier"], group, bucket)
         five_g[key] = five_g.get(key, False) or cell["tech"] in FIVE_G_TECHS
         if key not in best or cell["eirpDbm"] > best[key]["eirpDbm"]:
             best[key] = cell
 
     features = []
-    for key in sorted(best, key=lambda k: (k[0], _BAND_GROUP_ORDER[k[1]], str(k[2]).zfill(4))):
-        carrier, group, _ = key
+    for key in sorted(
+        best, key=lambda k: (k[0], k[1], _BAND_GROUP_ORDER[k[2]], str(k[3]).zfill(4))
+    ):
+        fwa, carrier, group, _ = key
         cell = best[key]
         features.append(
             {
                 "siteId": site["id"],
                 "carrier": carrier,
                 "bandGroup": group,
+                "fwa": fwa,
+                "status": site.get("status", ""),
                 "has5g": five_g[key],
                 "azm": 0 if cell["omni"] else round(cell["azimuthDeg"]) % 360,
                 "bwH": 360 if cell["omni"] else cell["horizBwDeg"],
@@ -187,9 +218,14 @@ def _world_y(lat: np.ndarray) -> np.ndarray:
 
 
 def _priority(site: Mapping, five_g: bool, mid_five_g: bool) -> float:
-    """Which sites survive low-zoom thinning: outdoor macro sites and fresh changes first."""
+    """Which sites survive low-zoom thinning: outdoor macro sites and fresh changes first.
+
+    Fixed-wireless-only sites rank below every mobile site: they are hidden by
+    default, and one that won its grid cell would leave a hole in the map.
+    """
     return (
-        (1000.0 if site["siteType"] == "O" else 0.0)
+        (-5000.0 if site["fwaOnly"] else 0.0)
+        + (1000.0 if site["siteType"] == "O" else 0.0)
         + (600.0 if site["status"] else 0.0)
         + (120.0 if mid_five_g else 0.0)
         + (60.0 if five_g else 0.0)
@@ -377,6 +413,7 @@ def vector_layers() -> list[dict]:
                 "bands": "String", "has5g": "Boolean", "hasMid5g": "Boolean",
                 "outdoor": "Boolean", "struct": "String", "maxHeight": "Number",
                 "maxBw": "Number", "cells": "Number", "sectors": "Number", "status": "String",
+                "hasFwa": "Boolean", "fwaOnly": "Boolean", "fwaNetwork": "String",
             },
         },
         {
@@ -385,8 +422,8 @@ def vector_layers() -> list[dict]:
             "maxzoom": MAX_ZOOM,
             "fields": {
                 "siteId": "String", "carrier": "String", "bandGroup": "String",
-                "has5g": "Boolean", "azm": "Number", "bwH": "Number", "eirpDbm": "Number",
-                "omni": "Boolean",
+                "fwa": "Boolean", "status": "String", "has5g": "Boolean", "azm": "Number",
+                "bwH": "Number", "eirpDbm": "Number", "omni": "Boolean",
             },
         },
     ]
@@ -491,7 +528,9 @@ def build_pmtiles(
     }
     metadata = {
         "name": "Canadian cell towers",
-        "description": "Cellular sites and antenna sectors from ISED's Site Data Extract",
+        "description": (
+            "Cellular and fixed wireless sites and antenna sectors from ISED's Site Data Extract"
+        ),
         "attribution": ATTRIBUTION,
         "type": "overlay",
         "version": data_date,

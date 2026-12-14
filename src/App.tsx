@@ -11,12 +11,12 @@ import { type FlyTarget, MapView, type MapViewHandle, type Sightline, type SiteR
 import { PinTestPanel } from './components/PinTestPanel';
 import { Toolbar } from './components/Toolbar';
 import { type CarrierTab, type HeatScope, type HeatState, TowerDrawer } from './components/TowerDrawer';
-import { BANDS, CARRIERS } from './data/carriers';
+import { BANDS, CARRIERS, FWA_COLOR, isSummaryCell } from './data/carriers';
 import { loadChangelog, loadMeta } from './data/shardStore';
 import { isRfCancelled } from './rf/engine';
 import type { HeatmapMode, PinAnalysisResult, SectorSignalEstimate } from './rf/propagation';
 import { analyzePinLocation, cancelHeatmap, cancelPinAnalysis, computeTowerHeatmap } from './rf/rfClient';
-import type { ChangelogData, ChangelogEntry, DatasetMeta, SiteRecord } from './types/tower';
+import type { CellRecord, ChangelogData, ChangelogEntry, DatasetMeta, SiteRecord } from './types/tower';
 import type { BasemapId, FilterState, SectorColorMode } from './utils/filters';
 import { copyText } from './utils/format';
 import { resolveSite, transmitterPosition } from './utils/siteLookup';
@@ -40,6 +40,12 @@ const EMPTY_CELLS: number[] = [];
 
 function errorMessage(cause: unknown, fallback: string): string {
   return cause instanceof Error && cause.message ? cause.message : fallback;
+}
+
+/** Cells that coverage is computed from for a carrier tab: the site's mobile cells unless it has none. */
+function coverageCells(site: SiteRecord, tab: CarrierTab): CellRecord[] {
+  const inService = isSummaryCell(site);
+  return site.cells.filter((c) => inService(c) && (tab === 'all' || c.carrier === tab));
 }
 
 export function App(): ReactNode {
@@ -113,7 +119,7 @@ export function App(): ReactNode {
   }, []);
 
   const runHeatmap = useCallback((site: SiteRecord, mode: HeatmapMode, scope: HeatScope, tab: CarrierTab) => {
-    const pool = tab === 'all' ? site.cells : site.cells.filter((c) => c.carrier === tab);
+    const pool = coverageCells(site, tab);
     const bands = scope === 'all' ? null : [...new Set(pool.filter((c) => BANDS[c.bandMhz].group === scope).map((c) => c.bandMhz))];
     setHeat((prev) => ({ status: 'running', result: prev.result, error: null }));
     computeTowerHeatmap({
@@ -171,7 +177,9 @@ export function App(): ReactNode {
           setSelection({ ref: { id: site.id, shard: site.shard, lat: site.lat, lng: site.lng }, site, loading: false, error: null });
           // Open on the carrier being filtered for when the tower is shared.
           const wanted = filtersRef.current.carriers;
-          if (wanted.length === 1 && site.carriers.length > 1 && site.carriers.includes(wanted[0])) setCarrierTab(wanted[0]);
+          if (!site.fwaOnly && wanted.length === 1 && site.carriers.length > 1 && site.carriers.includes(wanted[0])) {
+            setCarrierTab(wanted[0]);
+          }
           if (options.fly && !hasPoint) flyTo({ lat: site.lat, lng: site.lng, zoom: 14, withPanel: true });
         },
         (cause) => {
@@ -191,7 +199,7 @@ export function App(): ReactNode {
       setHoverCells(EMPTY_CELLS);
       setSelectedCells(EMPTY_CELLS);
       if (!site) return;
-      const pool = tab === 'all' ? site.cells : site.cells.filter((c) => c.carrier === tab);
+      const pool = coverageCells(site, tab);
       const scope = heatScope !== 'all' && !pool.some((c) => BANDS[c.bandMhz].group === heatScope) ? 'all' : heatScope;
       if (scope !== heatScope) setHeatScope(scope);
       if (heat.status !== 'idle') runHeatmap(site, heatMode, scope, tab);
@@ -385,7 +393,9 @@ export function App(): ReactNode {
         sectorColorMode={sectorColorMode}
         site={site}
         selectedPoint={selectedPoint}
-        selectedColor={site ? CARRIERS[carrierTab === 'all' ? site.primaryCarrier : carrierTab].color : '#12171c'}
+        selectedColor={
+          site ? (site.fwaOnly ? FWA_COLOR : CARRIERS[carrierTab === 'all' ? site.primaryCarrier : carrierTab].color) : '#12171c'
+        }
         lobeCarriers={lobeCarriers}
         highlightCells={highlightCells}
         focusCell={focusCell}

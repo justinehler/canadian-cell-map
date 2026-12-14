@@ -7,9 +7,13 @@
  * evaluated with terrain diffraction, Fresnel clearance and the antenna
  * pattern. Co-channel sectors found along the way supply the interference
  * for SINR, so speeds reflect the actual neighbour layout.
+ *
+ * Only public mobile cells take part. Fixed wireless and private network cells
+ * (`service: 'fwa'`) cannot serve a phone, so they are never a candidate, and
+ * a site made up of nothing else is not counted as a site in range.
  */
 import type { BandMhz, CarrierId, RadioTech, SiteRecord } from '../types/tower';
-import { expandCarriersWithMocn, getCarrier, isMocnServed, sortCarriers } from '../data/carriers';
+import { expandCarriersWithMocn, getCarrier, isFwaCell, isMocnServed, siteHasMobile, sortCarriers } from '../data/carriers';
 import { angleDiffDeg, haversineKm, initialBearingDeg } from './antenna';
 import { type EngineDeps, engineNow, throwIfCancelled } from './engine';
 import {
@@ -147,6 +151,7 @@ export async function analyzePinLocation(request: PinAnalysisRequest, deps: PinE
 
   const entries: SiteEntry[] = [];
   for (const site of sites) {
+    if (!siteHasMobile(site)) continue;
     const distanceKm = haversineKm(site.lat, site.lng, lat, lng);
     if (distanceKm > radiusKm) continue;
     entries.push({
@@ -169,6 +174,7 @@ export async function analyzePinLocation(request: PinAnalysisRequest, deps: PinE
     entry.carriers = buildLogicalCarriers(entry.site.cells);
     for (const carrier of entry.carriers) {
       const cell = carrier.cell;
+      if (isFwaCell(cell)) continue;
       if (eligible && !eligible.has(cell.carrier)) continue;
       const params = cellRfParams(cell, entry.site);
       sectors.push({

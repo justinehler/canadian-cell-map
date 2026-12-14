@@ -147,6 +147,15 @@ a {
   border-radius: 50%;
 }
 
+/* Fixed wireless: a hollow ring, as on the map. The ring colour is set inline from FWA_COLOR. */
+.dot--fwa {
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border: 2px solid;
+  background: #fff;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Layout                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -499,6 +508,14 @@ a {
 
 .tag--beam {
   margin-left: 6px;
+}
+
+.tag--fwa {
+  margin-left: 5px;
+  height: 16px;
+  padding: 0 4px;
+  font-size: 10px;
+  cursor: help;
 }
 
 .tag--main {
@@ -944,6 +961,24 @@ a {
 .single-carrier .muted {
   font-weight: 400;
   font-size: 12px;
+}
+
+.fwa-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fwa-summary .note,
+.fwa-also {
+  margin: 0;
+  font-size: 12px;
+}
+
+.fwa-also {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .coverage__controls,

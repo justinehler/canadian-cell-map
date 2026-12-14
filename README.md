@@ -5,6 +5,7 @@ Interactive map of Canadian cellular towers built from ISED's monthly [Terrestri
 ## What's included
 
 - **Automated monthly ISED ETL (`etl/`)**: Checks `Site_Data_Extract_FX.zip` via HTTP `ETag`/`Last-Modified`, normalizes mixed power units (W vs. dBm) and downtilt signs, clusters colocated carriers within 25 m, builds PMTiles vector tiles + 0.25° spatial detail shards, and generates a monthly deployment changelog.
+- **Fixed wireless kept apart from mobile**: Classifies fixed wireless and private network cells (Rogers Seaside Wireless, Bell Wireless Home Internet, Xplore, Cogeco, WBS licences, private LTE) in `etl/service.py`, so they never count as mobile towers or mobile coverage. They are hidden on the map until the `Fixed wireless` switch is on.
 - **Directionality & downtilt visualization**: Draws 3GPP-shaped radiation lobes from filed azimuth, horizontal beamwidth, frequency band, and EIRP, along with vertical downtilt ground-strike arcs and an interactive 360° sector rose.
 - **Terrain-aware signal & pin testing**: Fetches public 30 m AWS Terrarium elevation tiles in a Web Worker to compute knife-edge terrain diffraction, first Fresnel zone clearance, estimated RSRP, and bandwidth/MIMO capacity scores for any selected tower or dropped pin in Canada.
 - **Monthly deployment updates**: Compares consecutive monthly snapshots to highlight new, 5G-upgraded, and removed sites (and uses recent 30-day `date_last_changed` filings on initial bootstrap).

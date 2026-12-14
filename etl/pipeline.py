@@ -51,7 +51,13 @@ def load_snapshot(location: str | None, label: str) -> dict | None:
     if not path.is_file():
         log(f"{label} {path} not found")
         return None
-    snapshot = changelog.read_snapshot(path)
+    try:
+        snapshot = changelog.read_snapshot(path)
+    except changelog.SnapshotVersionError as error:
+        # An index built under older classification rules cannot be compared
+        # site for site; this build falls back to the bootstrap changelog.
+        log(f"{label} ignored: {error}")
+        return None
     log(f"{label}: {snapshot.get('dataDate')} ({snapshot.get('siteCount', 0):,} sites)")
     return snapshot
 
@@ -118,23 +124,40 @@ def write_shards(sites: list[dict], cells_json: list[str], shard_dir: Path) -> t
 
 
 def dataset_stats(sites: list[dict], flags: list[tuple[bool, bool]], con) -> dict:
+    """``DatasetMeta.stats``.
+
+    Totals, ``outdoorSites`` and ``byProvince`` count everything in the dataset.
+    The 5G counts, ``byCarrier`` and ``byBand`` describe mobile service only, so
+    a carrier's numbers never include the fixed wireless network it also owns.
+    """
+    mobile = f"service = '{normalize.SERVICE_MOBILE}'"
     by_carrier: dict[str, dict] = {}
     by_province: dict[str, dict] = {}
     for site in sites:
-        for carrier in site["carriers"]:
-            by_carrier.setdefault(carrier, {"sites": 0, "cells": 0})["sites"] += 1
+        if site["hasMobile"]:
+            for carrier in site["carriers"]:
+                by_carrier.setdefault(carrier, {"sites": 0, "cells": 0})["sites"] += 1
         row = by_province.setdefault(site["province"] or "XX", {"sites": 0, "cells": 0})
         row["sites"] += 1
         row["cells"] += site["cellCount"]
-    for carrier, cells in con.execute("SELECT carrier, count(*) FROM cells GROUP BY 1").fetchall():
+    for carrier, cells in con.execute(
+        f"SELECT carrier, count(*) FROM cells WHERE {mobile} GROUP BY 1"
+    ).fetchall():
         by_carrier.setdefault(carrier, {"sites": 0, "cells": 0})["cells"] = cells
-    by_band = dict(con.execute("SELECT band, count(*) FROM cells GROUP BY 1 ORDER BY 1").fetchall())
+    by_band = dict(
+        con.execute(
+            f"SELECT band, count(*) FROM cells WHERE {mobile} GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    )
+    fwa_cells = con.execute(f"SELECT count(*) FROM cells WHERE NOT {mobile}").fetchone()[0]
     return {
         "totalSites": len(sites),
         "totalCells": sum(site["cellCount"] for site in sites),
+        "fwaOnlySites": sum(site["fwaOnly"] for site in sites),
+        "fwaCells": fwa_cells,
         "outdoorSites": sum(site["siteType"] == "O" for site in sites),
-        "sitesWith5G": sum(f[0] for f in flags),
-        "sitesWithMidBand5G": sum(f[1] for f in flags),
+        "sitesWith5G": sum(f[0] for site, f in zip(sites, flags) if site["hasMobile"]),
+        "sitesWithMidBand5G": sum(f[1] for site, f in zip(sites, flags) if site["hasMobile"]),
         "byCarrier": {
             c: by_carrier[c] for c in normalize.CARRIER_IDS if c in by_carrier
         },
@@ -176,6 +199,7 @@ def build(args: argparse.Namespace) -> int:
             f"-> {stats.cells:,} cells (data date {stats.data_date})"
         )
         log(f"power units (cells): {stats.power_cells}")
+        log(f"fixed wireless cells: {stats.fwa_cells:,} {stats.fwa_networks}")
         log(f"Watt filing batches: {', '.join(stats.watt_batches) or 'none'}")
 
         site_count = normalize.assign_sites(con)
@@ -251,8 +275,10 @@ def build(args: argparse.Namespace) -> int:
                 ),
             )
         status_by_id = changelog.statuses(changes)
-        for site in sites:
+        for site, site_sectors in zip(sites, sectors):
             site["status"] = status_by_id.get(site["id"], "")
+            for sector in site_sectors:
+                sector["status"] = site["status"]
         log(f"changelog ({log_data['mode']}): {log_data['counts']}")
 
         shards, shard_bytes = write_shards(sites, cells_json, out_dir / "shards")
@@ -292,7 +318,7 @@ def build(args: argparse.Namespace) -> int:
         # meta.json goes last: its presence marks a complete, consistent dataset.
         write_atomic(out_dir / "meta.json", json.dumps(meta, **_JSON_COMPACT))
 
-        log(f"stats: {json.dumps({k: v for k, v in meta['stats'].items() if k.startswith(('total', 'outdoor', 'sitesWith'))})}")
+        log(f"stats: {json.dumps({k: v for k, v in meta['stats'].items() if k.startswith(('total', 'fwa', 'outdoor', 'sitesWith'))})}")
         log(f"by carrier: {json.dumps(meta['stats']['byCarrier'])}")
         log(f"tiles by zoom: {json.dumps(tile_stats['byZoom'])}")
         log(f"snapshot index: {snapshot_out.stat().st_size / 1e6:.2f} MB")

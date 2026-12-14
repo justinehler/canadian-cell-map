@@ -23,9 +23,13 @@ import {
   bandColor,
   bandGroupOf,
   bestTech,
+  FWA_COLOR,
   carrierColor,
   carrierName,
+  cellColor,
   getBand,
+  isFwaCell,
+  isSummaryCell,
   sortCarriers,
 } from '../data/carriers';
 
@@ -429,8 +433,8 @@ export function buildSectorLobeFeature(
       cellCount: 1,
       cellIndexes: cellIndex >= 0 ? [cellIndex] : [],
       radiusKm,
-      color: carrierColor(cell.carrier),
-      carrierColor: carrierColor(cell.carrier),
+      color: cellColor(cell),
+      carrierColor: cellColor(cell),
       bandColor: bandColor(cell.bandMhz),
       sortKey: 0,
     },
@@ -510,6 +514,10 @@ function circularMeanDeg(values: number[]): number {
  * radius so sectors that share an azimuth stay visible. Grouped by band,
  * radius follows the band's reach: low bands draw the largest lobes.
  * Features are ordered largest first so smaller lobes render on top.
+ *
+ * Only the site's mobile cells are drawn; fixed wireless cells on a mobile
+ * tower get no lobe. A fixed-wireless-only site draws its fixed wireless
+ * cells, in the fixed wireless colour when grouped by carrier.
  */
 export function buildSiteSectorGeoJSON(site: SiteRecord, options: SiteSectorOptions = {}): SectorLobeCollection {
   const groupBy = options.groupBy ?? 'carrier';
@@ -520,8 +528,10 @@ export function buildSiteSectorGeoJSON(site: SiteRecord, options: SiteSectorOpti
   const bandFilter = options.bands?.length ? new Set(options.bands) : null;
   const techFilter = options.techs?.length ? new Set(options.techs) : null;
 
+  const inService = isSummaryCell(site);
   const groups = new Map<string, SectorMember[]>();
   site.cells.forEach((cell, index) => {
+    if (!inService(cell)) return;
     if (carrierFilter && !carrierFilter.has(cell.carrier)) return;
     if (bandFilter && !bandFilter.has(cell.bandMhz)) return;
     if (techFilter && !techFilter.has(cell.tech)) return;
@@ -564,6 +574,8 @@ export function buildSiteSectorGeoJSON(site: SiteRecord, options: SiteSectorOpti
       const techs = [...new Set(cluster.map((m) => m.cell.tech))];
       const primaryBand = groupBy === 'band' ? (Number(groupKey) as BandMhz) : bands[0];
       const primaryCarrier = groupBy === 'carrier' ? (groupKey as CarrierId) : carriers[0];
+      // Every cell drawn for a site shares one service, so the first one decides.
+      const ownerColor = isFwaCell(cluster[0].cell) ? FWA_COLOR : carrierColor(primaryCarrier);
       const key = `${site.id}:${groupBy}:${groupKey}:${omni ? 'omni' : Math.round(azimuthDeg)}`;
       features.push({
         type: 'Feature',
@@ -596,8 +608,8 @@ export function buildSiteSectorGeoJSON(site: SiteRecord, options: SiteSectorOpti
           cellCount: cluster.length,
           cellIndexes: cluster.map((m) => m.index),
           radiusKm,
-          color: groupBy === 'carrier' ? carrierColor(primaryCarrier) : bandColor(primaryBand),
-          carrierColor: carrierColor(primaryCarrier),
+          color: groupBy === 'carrier' ? ownerColor : bandColor(primaryBand),
+          carrierColor: ownerColor,
           bandColor: bandColor(primaryBand),
           sortKey: 0,
         },
@@ -744,7 +756,7 @@ export function buildDowntiltFootprintFeatures(
     siteId: site.id,
     carrier: cell.carrier,
     bandMhz: cell.bandMhz,
-    color: options.color ?? carrierColor(cell.carrier),
+    color: options.color ?? cellColor(cell),
     innerEdgeKm: footprint.innerEdgeKm,
     mainStrikeKm: footprint.mainStrikeKm,
     outerEdgeKm: footprint.outerEdgeKm,

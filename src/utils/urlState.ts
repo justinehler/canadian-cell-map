@@ -79,6 +79,7 @@ export function parseUrlState(search: string): UrlState {
         .filter((b): b is BandMhz => BAND_LIST.includes(b as BandMhz)),
       outdoorOnly: flag(q.get('outdoor'), false),
       recentOnly: flag(q.get('recent'), false),
+      fwa: flag(q.get('fwa'), DEFAULT_FILTERS.fwa),
     },
   };
 }
@@ -107,6 +108,7 @@ export function buildQuery(state: UrlStateInput): string {
   if (f.bands.length) q.set('bands', f.bands.join(','));
   if (f.outdoorOnly) q.set('outdoor', '1');
   if (f.recentOnly) q.set('recent', '1');
+  if (f.fwa) q.set('fwa', '1');
   if (state.sectors) q.set('sectors', state.sectors);
   // Commas are safe in a query string and keep the link readable.
   return q.toString().replace(/%2C/g, ',');

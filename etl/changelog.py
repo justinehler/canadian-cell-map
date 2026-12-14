@@ -22,6 +22,13 @@ The snapshot index is a small gzip JSON keyed by ``siteId``. It stores, per
 site, ``lat, lng, province, location, carriers, techs, bands, cellCount`` plus
 ``has5g``/``hasMid5g`` flags and a per-carrier tech/band breakdown used for
 carrier-level attribution.
+
+The changelog reports mobile service only. A site's entry describes its mobile
+cells; a site with none (fixed wireless or a private network) stays in the index
+with ``fwaOnly`` set, so that it can be recognized next month, but never produces
+a change. A fixed wireless site that gains mobile cells is a new site, and a
+site that loses its last mobile cell is a removed one. Version 1 indexes predate
+this split and are rejected (``SnapshotVersionError``) rather than diffed.
 """
 
 from __future__ import annotations
@@ -43,9 +50,11 @@ from etl.normalize import (
     has_5g,
     has_mid_band_5g,
     shard_for,
+    summary_cells,
 )
+from etl.service import SERVICE_MOBILE
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 BOOTSTRAP_WINDOW_DAYS = 30
 MAX_ENTRIES = 500
 #: Slots guaranteed to each change type before the rest is filled by significance.
@@ -80,6 +89,10 @@ def _sorted_carriers(carriers: Iterable[str]) -> list[str]:
     return sorted(set(carriers), key=lambda c: CARRIER_RANK.get(c, len(CARRIER_RANK)))
 
 
+class SnapshotVersionError(ValueError):
+    """A snapshot index written by an incompatible version of the ETL."""
+
+
 def entry_from_cells(cells: Sequence[dict], site: Mapping) -> dict:
     """Snapshot entry for ``site`` as it would look with only ``cells`` on air."""
     per_carrier: dict[str, dict[str, set]] = {}
@@ -110,8 +123,15 @@ def entry_from_cells(cells: Sequence[dict], site: Mapping) -> dict:
 
 
 def snapshot_entry(site: Mapping) -> dict:
-    """Snapshot entry for a full ``SiteRecord`` (needs ``site['cells']``)."""
-    return entry_from_cells(site["cells"], site)
+    """Snapshot entry for a full ``SiteRecord`` (needs ``site['cells']``).
+
+    Built from the site's mobile cells; a site without any is described by its
+    fixed wireless cells and flagged ``fwaOnly``.
+    """
+    entry = entry_from_cells(summary_cells(site["cells"]), site)
+    if site["fwaOnly"]:
+        entry["fwaOnly"] = True
+    return entry
 
 
 def build_snapshot(
@@ -149,7 +169,10 @@ def read_snapshot(path: Path) -> dict:
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("sites"), dict):
         raise ValueError(f"{path} is not a snapshot index")
     if snapshot.get("version") != SNAPSHOT_VERSION:
-        raise ValueError(f"{path}: unsupported snapshot version {snapshot.get('version')!r}")
+        raise SnapshotVersionError(
+            f"{path}: unsupported snapshot version {snapshot.get('version')!r} "
+            f"(this build reads version {SNAPSHOT_VERSION})"
+        )
     return snapshot
 
 
@@ -341,16 +364,31 @@ def diff_snapshots(previous: Mapping, current: Mapping) -> list[SiteChange]:
     changes: list[SiteChange] = []
     for site_id, entry in cur_sites.items():
         if site_id in prev_sites:
-            change = compare_entries(site_id, prev_sites[site_id], entry)
+            before = prev_sites[site_id]
         elif site_id in moved:
-            change = compare_entries(site_id, prev_sites[moved[site_id]], entry)
+            before = prev_sites[moved[site_id]]
         else:
-            change = compare_entries(site_id, None, entry)
+            before = None
+        had_mobile = before is not None and not before.get("fwaOnly")
+        if entry.get("fwaOnly"):
+            # Fixed wireless only now: nothing to report unless mobile service left.
+            change = (
+                SiteChange(
+                    site_id=site_id,
+                    change_type="removed",
+                    entry=before,
+                    carriers=list(before.get("carriers", ())),
+                )
+                if had_mobile
+                else None
+            )
+        else:
+            change = compare_entries(site_id, before if had_mobile else None, entry)
         if change is not None:
             change.date = current_date
             changes.append(change)
     for site_id, entry in gone.items():
-        if site_id in moved_prev:
+        if site_id in moved_prev or entry.get("fwaOnly"):
             continue
         changes.append(
             SiteChange(
@@ -391,8 +429,13 @@ def find_bulk_refilings(
 def bootstrap_change(
     site: Mapping, cutoff: str, bulk_refilings: set[tuple[str, str]] = frozenset()
 ) -> SiteChange | None:
-    """Classify one site from the ``lastChanged`` dates of its cells (needs ``site['cells']``)."""
-    cells = site["cells"]
+    """Classify one site from the ``lastChanged`` dates of its cells (needs ``site['cells']``).
+
+    Only mobile cells count; a fixed-wireless-only site never produces a change.
+    """
+    cells = [cell for cell in site["cells"] if cell["service"] == SERVICE_MOBILE]
+    if not cells:
+        return None
     recent_flags = [
         cell["lastChanged"] >= cutoff
         and (cell["licensee"], cell["lastChanged"]) not in bulk_refilings

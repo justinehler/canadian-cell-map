@@ -11,7 +11,9 @@ import type {
   BandGroup,
   BandMhz,
   CarrierId,
+  CellRecord,
   RadioTech,
+  SiteRecord,
   SiteTypeCode,
   StructureTypeCode,
 } from '../types/tower';
@@ -180,6 +182,103 @@ export function cellServesCarriers(
 /** True when `subscriber` reaches `licensee`'s cell only through the MOCN partnership. */
 export function isMocnServed(subscriber: CarrierId, licensee: CarrierId): boolean {
   return subscriber !== licensee && getCarrier(subscriber).mocnPartners.includes(licensee);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Fixed wireless                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Fixed wireless internet and private networks are filed with ISED like mobile
+ * cells but cannot serve a phone. The ETL tags them `service: 'fwa'`; the map
+ * hides them by default and, when shown, draws them in this colour rather
+ * than their owner's, so a Seaside Wireless site never reads as Rogers.
+ */
+export const FWA_COLOR = '#78716C';
+export const FWA_ON_COLOR = readableTextColor(FWA_COLOR);
+export const FWA_LABEL = 'Fixed wireless';
+export const FWA_SHORT_LABEL = 'FWA';
+export const FWA_PRIVATE_LABEL = 'Private network';
+export const FWA_ONLY_NOTE = 'Fixed wireless service only, not available to mobile phones.';
+export const FWA_PRIVATE_ONLY_NOTE = 'Private network only, not available to mobile phones.';
+
+/** `primary` and `carriers` value of a fixed-wireless-only site in the tower tiles. */
+export const FWA_TILE_CARRIER = 'fwa';
+
+/** `fwaNetwork` values that describe a kind of network rather than name one. */
+const FWA_UNBRANDED: ReadonlySet<string> = new Set([FWA_LABEL, FWA_PRIVATE_LABEL]);
+
+type ServiceCell = Pick<CellRecord, 'service'>;
+type FwaCell = Pick<CellRecord, 'service' | 'fwaNetwork' | 'carrier' | 'licensee'>;
+
+export function isFwaCell(cell: ServiceCell): boolean {
+  return cell.service === 'fwa';
+}
+
+/** True when a site has at least one mobile cell. */
+export function siteHasMobile(site: Pick<SiteRecord, 'cells'>): boolean {
+  return site.cells.some((cell) => !isFwaCell(cell));
+}
+
+/**
+ * The cells a site's summary, sector rose and coverage describe: its mobile
+ * cells, or every cell when the site is fixed wireless only.
+ */
+export function isSummaryCell(site: Pick<SiteRecord, 'cells'>): (cell: ServiceCell) => boolean {
+  const mobile = siteHasMobile(site);
+  return (cell) => !mobile || !isFwaCell(cell);
+}
+
+/** Map and chart colour of a cell: its carrier's, or the fixed wireless colour. */
+export function cellColor(cell: Pick<CellRecord, 'service' | 'carrier'>): string {
+  return isFwaCell(cell) ? FWA_COLOR : carrierColor(cell.carrier);
+}
+
+/** "Fixed wireless", or "Private network" for a private or test network. */
+export function fwaKindLabel(network: string | null | undefined): string {
+  return network === FWA_PRIVATE_LABEL ? FWA_PRIVATE_LABEL : FWA_LABEL;
+}
+
+/** Map tooltip lead for a fixed-wireless-only site: "Fixed wireless: Seaside Wireless". */
+export function fwaSiteLabel(network: string | null | undefined): string {
+  return network && !FWA_UNBRANDED.has(network) ? `${FWA_LABEL}: ${network}` : fwaKindLabel(network);
+}
+
+/**
+ * Who runs a fixed wireless cell, for display: the network brand when there
+ * is one ("Xplore", "Bell Wireless Home Internet"), otherwise the licensee.
+ */
+export function fwaOperatorName(cell: FwaCell): string {
+  if (cell.fwaNetwork && !FWA_UNBRANDED.has(cell.fwaNetwork)) return cell.fwaNetwork;
+  return cell.licensee.replace(/[\s,]+$/, '') || fwaKindLabel(cell.fwaNetwork);
+}
+
+/**
+ * Operator with its parent when the brand does not already say it:
+ * "Seaside Wireless (owned by Rogers)", but plain "Bell Wireless Home Internet".
+ */
+export function fwaOperatorLabel(cell: FwaCell): string {
+  const name = fwaOperatorName(cell);
+  if (cell.carrier === 'other' || !cell.fwaNetwork || FWA_UNBRANDED.has(cell.fwaNetwork)) return name;
+  const owner = getCarrier(cell.carrier).shortName;
+  return name.toLowerCase().includes(owner.toLowerCase()) ? name : `${name} (owned by ${owner})`;
+}
+
+/** Hover text for the FWA pill on a cell row. */
+export function fwaCellHint(cell: FwaCell): string {
+  const kind = cell.fwaNetwork === FWA_PRIVATE_LABEL ? 'private network' : 'fixed wireless';
+  return `${fwaOperatorName(cell)}: ${kind}, not for phones`;
+}
+
+/** Distinct operators of a site's fixed wireless cells, most cells first. */
+export function fwaOperatorLabels(cells: readonly FwaCell[]): string[] {
+  const counts = new Map<string, number>();
+  for (const cell of cells) {
+    if (!isFwaCell(cell)) continue;
+    const label = fwaOperatorLabel(cell);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([label]) => label);
 }
 
 /* -------------------------------------------------------------------------- */

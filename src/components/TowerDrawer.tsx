@@ -1,6 +1,11 @@
 /**
  * Site detail panel: header, carrier tabs, sector rose, terrain coverage
  * controls, band summary and the full cell table.
+ *
+ * The rose, coverage and band summary describe the site's mobile cells. Fixed
+ * wireless cells on a mobile tower appear only in the cell table, marked FWA.
+ * A fixed-wireless-only site is named by its network, never by the carrier
+ * that owns it or that carrier's mobile brands.
  */
 import { ArrowDown, ArrowLeft, ArrowUp } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
@@ -8,9 +13,21 @@ import {
   BANDS,
   BAND_GROUP_LABELS,
   CARRIERS,
+  FWA_COLOR,
+  FWA_ONLY_NOTE,
+  FWA_ON_COLOR,
+  FWA_PRIVATE_LABEL,
+  FWA_PRIVATE_ONLY_NOTE,
+  FWA_SHORT_LABEL,
   TECH_LABELS,
   TECH_RANK,
   antennaTypeLabel,
+  fwaCellHint,
+  fwaKindLabel,
+  fwaOperatorLabels,
+  fwaOperatorName,
+  isFwaCell,
+  isSummaryCell,
   siteTypeLabel,
   sortCarriers,
   structureTypeLabel,
@@ -22,7 +39,7 @@ import type { BandGroup, BandMhz, CarrierId, CellRecord, RadioTech, SiteRecord }
 import { BAND_GROUP_SHORT } from '../utils/filters';
 import { formatDate, formatLatLng, formatLocation, formatNumber, formatTilt } from '../utils/format';
 import { type RoseCell, SectorRose } from './SectorRose';
-import { CarrierDot, CloseButton, CopyValue, Drawer, Segmented, Spinner, Switch } from './ui';
+import { CarrierDot, CloseButton, CopyValue, Drawer, FwaDot, Segmented, Spinner, Switch } from './ui';
 
 export type HeatScope = 'all' | BandGroup;
 export type CarrierTab = 'all' | CarrierId;
@@ -170,6 +187,13 @@ function bandRows(entries: readonly RoseCell[]): BandRow[] {
     }));
 }
 
+const FWA_TAG_STYLE = { background: FWA_COLOR, color: FWA_ON_COLOR } as const;
+
+/** Name shown for a cell in the carrier column: its carrier, or the operator of an independent fixed wireless cell. */
+function cellOwnerName(cell: CellRecord): string {
+  return isFwaCell(cell) && cell.carrier === 'other' ? fwaOperatorName(cell) : CARRIERS[cell.carrier].shortName;
+}
+
 function terrainLabel(result: HeatmapResult, lat: number): string {
   if (!result.terrainAvailable || result.terrainZoom === null) return 'Flat-earth fallback';
   const metres = metersPerPixel(lat, result.terrainZoom);
@@ -191,11 +215,21 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
       .filter((entry) => carrierTab === 'all' || entry.cell.carrier === carrierTab);
   }, [site, carrierTab]);
 
+  // What the rose, coverage scope and band summary describe: mobile cells, unless the site has none.
+  const summaryEntries = useMemo<RoseCell[]>(() => {
+    if (!site) return [];
+    const inService = isSummaryCell(site);
+    return entries.filter((entry) => inService(entry.cell));
+  }, [site, entries]);
+  const fwaOnly = site?.fwaOnly === true;
+  const fwaOperators = useMemo(() => (site?.hasFwa ? fwaOperatorLabels(site.cells) : []), [site]);
+
   const highlight = useMemo(() => new Set(hoverCells.length ? hoverCells : selectedCells), [hoverCells, selectedCells]);
   const selected = useMemo(() => new Set(selectedCells), [selectedCells]);
-  const bands = useMemo(() => bandRows(entries), [entries]);
+  const bands = useMemo(() => bandRows(summaryEntries), [summaryEntries]);
 
-  const showCarrierColumn = carrierTab === 'all' && carriers.length > 1;
+  // Fixed wireless cells can belong to an operator that has no mobile cells here, so count owners in the table itself.
+  const showCarrierColumn = carrierTab === 'all' && new Set(entries.map((e) => e.cell.carrier)).size > 1;
   const columns = useMemo(() => (showCarrierColumn ? [CARRIER_COLUMN, ...COLUMNS] : COLUMNS), [showCarrierColumn]);
 
   const sorted = useMemo(() => {
@@ -221,7 +255,7 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
   }, [selectedCells]);
 
   const scopeOptions = useMemo(() => {
-    const present = new Set(entries.map((e) => BANDS[e.cell.bandMhz].group));
+    const present = new Set(summaryEntries.map((e) => BANDS[e.cell.bandMhz].group));
     return [
       { value: 'all' as HeatScope, label: 'All' },
       ...(['low', 'mid', 'high'] as const).map((group) => ({
@@ -231,7 +265,7 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
         title: BAND_GROUP_LABELS[group],
       })),
     ];
-  }, [entries]);
+  }, [summaryEntries]);
 
   const selectRow = (index: number): void => {
     selectionFromTable.current = true;
@@ -247,6 +281,11 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
           </button>
         ) : null}
         <h2 className="drawer__title">{site ? formatLocation(site.location) : props.error ? 'Site unavailable' : 'Loading site'}</h2>
+        {fwaOnly ? (
+          <span className="tag" style={FWA_TAG_STYLE}>
+            {fwaKindLabel(site?.fwaNetwork)}
+          </span>
+        ) : null}
         {site?.status ? <span className={`tag tag--${site.status}`}>{site.status === 'new' ? 'New' : 'Upgraded'}</span> : null}
         <CloseButton label="Close site" onClick={props.onClose} />
       </div>
@@ -285,7 +324,15 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
 
   return (
     <Drawer label="Site detail" header={header}>
-      {carriers.length > 1 ? (
+      {fwaOnly ? (
+        <div className="fwa-summary">
+          <div className="single-carrier">
+            <FwaDot />
+            <span>{fwaOperators.join(', ')}</span>
+          </div>
+          <p className="note">{site.fwaNetwork === FWA_PRIVATE_LABEL ? FWA_PRIVATE_ONLY_NOTE : FWA_ONLY_NOTE}</p>
+        </div>
+      ) : carriers.length > 1 ? (
         <div className="tabs" role="group" aria-label="Carriers on this site">
           {(['all', ...carriers] as CarrierTab[]).map((tab) => {
             const count = tab === 'all' ? site.cells.length : site.cells.filter((c) => c.carrier === tab).length;
@@ -313,10 +360,16 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
           ) : null}
         </div>
       )}
+      {!fwaOnly && fwaOperators.length ? (
+        <p className="note fwa-also">
+          <FwaDot />
+          <span>Fixed wireless also on this site: {fwaOperators.join(', ')}</span>
+        </p>
+      ) : null}
 
       <section className="section" aria-label="Sector directions">
         <SectorRose
-          cells={entries}
+          cells={summaryEntries}
           highlight={highlight}
           selected={selected}
           onHover={props.onHoverCells}
@@ -481,12 +534,19 @@ export function TowerDrawer(props: TowerDrawerProps): ReactNode {
                     {showCarrierColumn ? (
                       <td>
                         <span className="cell-carrier">
-                          <CarrierDot color={CARRIERS[cell.carrier].color} />
-                          {CARRIERS[cell.carrier].shortName}
+                          {isFwaCell(cell) ? <FwaDot /> : <CarrierDot color={CARRIERS[cell.carrier].color} />}
+                          {cellOwnerName(cell)}
                         </span>
                       </td>
                     ) : null}
-                    <td>{TECH_LABELS[cell.tech]}</td>
+                    <td>
+                      {TECH_LABELS[cell.tech]}
+                      {!fwaOnly && isFwaCell(cell) ? (
+                        <span className="tag tag--fwa" style={FWA_TAG_STYLE} title={fwaCellHint(cell)}>
+                          {FWA_SHORT_LABEL}
+                        </span>
+                      ) : null}
+                    </td>
                     <td className="num is-num">{cell.bandMhz}</td>
                     <td className="num is-num">{formatNumber(cell.txFreqMhz, 1)}</td>
                     <td className="num is-num">{formatNumber(cell.bwMhz)}</td>

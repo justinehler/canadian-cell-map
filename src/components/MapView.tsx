@@ -17,7 +17,7 @@ import maplibregl, {
 } from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
 import { type ReactNode, type Ref, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { CARRIERS } from '../data/carriers';
+import { CARRIERS, fwaSiteLabel, isSummaryCell } from '../data/carriers';
 import { resolveDataUrl } from '../data/shardStore';
 import {
   buildDowntiltFootprintFeatures,
@@ -38,6 +38,8 @@ import {
   sectorFilter,
   towerColor,
   towerFilter,
+  towerNumberByZoom,
+  towerStrokeColor,
 } from '../utils/filters';
 import type { MapViewState } from '../utils/urlState';
 
@@ -225,6 +227,53 @@ const TOWER_RADIUS_STOPS: ReadonlyArray<readonly [number, number]> = [
   [15, 8.5],
 ];
 
+/** White outline of a carrier dot, by zoom. */
+const TOWER_STROKE_STOPS: ReadonlyArray<readonly [number, number]> = [
+  [3, 0],
+  [5, 0.4],
+  [8, 1],
+  [12, 1.6],
+];
+
+/**
+ * A fixed wireless site is a hollow ring with the footprint of a carrier dot:
+ * a white centre of this share of the radius, and the rest as coloured outline.
+ */
+const FWA_RING_FILL = 0.6;
+
+function stopValue(stops: ReadonlyArray<readonly [number, number]>, zoom: number): number {
+  if (zoom <= stops[0][0]) return stops[0][1];
+  for (let i = 1; i < stops.length; i++) {
+    const [z1, v1] = stops[i];
+    if (zoom <= z1) {
+      const [z0, v0] = stops[i - 1];
+      return v0 + ((v1 - v0) * (zoom - z0)) / (z1 - z0);
+    }
+  }
+  return stops[stops.length - 1][1];
+}
+
+const round2 = (value: number): number => Math.round(value * 100) / 100;
+
+/** Fill radius of a tower circle: the full dot for a carrier site, the ring's centre for fixed wireless. */
+function towerRadius(): ExpressionSpecification {
+  return towerNumberByZoom(TOWER_RADIUS_STOPS.map(([zoom, r]) => [zoom, r, round2(r * FWA_RING_FILL)] as const));
+}
+
+function towerStrokeWidth(): ExpressionSpecification {
+  const zooms = [...new Set([...TOWER_STROKE_STOPS, ...TOWER_RADIUS_STOPS].map(([zoom]) => zoom))].sort((a, b) => a - b);
+  return towerNumberByZoom(
+    zooms.map(
+      (zoom) =>
+        [
+          zoom,
+          round2(stopValue(TOWER_STROKE_STOPS, zoom)),
+          round2(stopValue(TOWER_RADIUS_STOPS, zoom) * (1 - FWA_RING_FILL)),
+        ] as const,
+    ),
+  );
+}
+
 function x(expression: unknown): ExpressionSpecification {
   return expression as ExpressionSpecification;
 }
@@ -366,11 +415,11 @@ function buildStyle(props: MapViewProps, basemaps: BasemapParts): StyleSpecifica
       'source-layer': 'towers',
       ...(filter ? { filter } : {}),
       paint: {
-        'circle-radius': radiusByZoom(),
+        'circle-radius': towerRadius(),
         'circle-color': towerColor(props.filters),
         'circle-opacity': 0.96,
-        'circle-stroke-color': '#ffffff',
-        'circle-stroke-width': x(['interpolate', ['linear'], ['zoom'], 3, 0, 5, 0.4, 8, 1, 12, 1.6]),
+        'circle-stroke-color': towerStrokeColor(),
+        'circle-stroke-width': towerStrokeWidth(),
       },
     },
     {
@@ -456,12 +505,18 @@ function splitList(value: unknown): string[] {
 }
 
 function towerLabel(properties: Record<string, unknown>): string {
+  const cells = Number(properties.cells) || 0;
+  const count = `${cells} ${cells === 1 ? 'cell' : 'cells'}`;
+  if (properties.fwaOnly === true) {
+    // Named by its network, never by the carrier that owns it.
+    const network = typeof properties.fwaNetwork === 'string' ? properties.fwaNetwork : null;
+    return `${fwaSiteLabel(network)} (${count})`;
+  }
   const carriers = splitList(properties.carriers).map((id) => CARRIERS[id as CarrierId]?.shortName ?? id);
   const techs = splitList(properties.techs);
   const has5g = properties.has5g === true || techs.includes('5GNR') || techs.includes('5GDSS');
   const tech = has5g ? '5G' : techs.includes('LTE') ? 'LTE' : techs.includes('HSPA') ? 'HSPA' : techs.includes('GSM') ? 'GSM' : '';
-  const cells = Number(properties.cells) || 0;
-  const tail = [tech, `${cells} ${cells === 1 ? 'cell' : 'cells'}`].filter(Boolean).join(', ');
+  const tail = [tech, count].filter(Boolean).join(', ');
   return `${carriers.join(', ') || 'Unknown carrier'} (${tail})`;
 }
 
@@ -896,9 +951,10 @@ export function MapView(props: MapViewProps): ReactNode {
     if (showDowntilt) {
       // One arc per distinct beam: cells sharing a carrier, azimuth, tilt, height and band class strike the same ground.
       const allowed = lobeCarriers?.length ? new Set(lobeCarriers) : null;
+      const inService = isSummaryCell(site);
       const seen = new Set<string>();
       site.cells.forEach((cell, index) => {
-        if (index === focusCell || (allowed && !allowed.has(cell.carrier))) return;
+        if (index === focusCell || !inService(cell) || (allowed && !allowed.has(cell.carrier))) return;
         const azimuth = isOmniCell(cell) ? 'omni' : Math.round((cell.azimuthDeg ?? 0) / 6);
         const key = `${cell.carrier}|${azimuth}|${cell.tiltDeg}|${cell.antHeightM}|${cell.vertBwDeg}`;
         if (seen.has(key)) return;
